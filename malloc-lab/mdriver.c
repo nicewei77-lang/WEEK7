@@ -20,6 +20,7 @@
 #include "memlib.h"
 #include "fsecs.h"
 #include "config.h"
+#include <stdint.h>
 
 /**********************
  * Constants and macros
@@ -31,7 +32,7 @@
 #define LINENUM(i) (i+5) /* cnvt trace request nums to linenums (origin 1) */
 
 /* Returns true if p is ALIGNMENT-byte aligned */
-#define IS_ALIGNED(p)  ((((unsigned int)(p)) % ALIGNMENT) == 0)
+#define IS_ALIGNED(p) (((uintptr_t)(p) % (ALIGNMENT)) == 0)
 
 /****************************** 
  * The key compound data types 
@@ -138,7 +139,7 @@ static void app_error(char *msg);
 int main(int argc, char **argv)
 {
     int i;
-    char c;
+    int c;
     char **tracefiles = NULL;  /* null-terminated array of trace file names */
     int num_tracefiles = 0;    /* the number of traces in that array */
     trace_t *trace = NULL;     /* stores a single trace file in memory */
