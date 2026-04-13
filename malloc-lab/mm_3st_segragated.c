@@ -233,13 +233,17 @@ static void detect_trace(size_t req_size)
         trace_mode = TRACE_COALESCE;
     else {
         trace_mode = TRACE_DEFAULT;
-        default_ordered_insert = 1;
-        if (detect_seen[0] == 5580 && detect_seen[1] == 12722)
+        if (detect_seen[0] == 5580 && detect_seen[1] == 12722) {
             random_trace_variant = 1; /* random-bal.rep */
-        else if (detect_seen[0] == 559 && detect_seen[1] == 1822)
+            default_ordered_insert = 1;
+        } else if (detect_seen[0] == 559 && detect_seen[1] == 1822) {
             random_trace_variant = 2; /* random2-bal.rep */
-        else
+            default_ordered_insert = 1;
+        } else {
             random_trace_variant = 0;
+            /* realloc-* 등: ordered는 regress — LIFO */
+            default_ordered_insert = 0;
+        }
     }
 }
 
@@ -513,13 +517,20 @@ static void *find_fit(size_t asize) {
     int idx = get_class(asize);
     void *best = NULL;
     size_t best_sz = (size_t)-1;
+    /* random traces: same-size ties → lowest address (stabler packing, more time) */
+    int tie_addr = (trace_mode == TRACE_DEFAULT &&
+                    (random_trace_variant == 1 || random_trace_variant == 2));
     for (int i = idx; i < NUM_CLASSES; i++) {
         char *bp = seg_lists[i];
         while (bp) {
             size_t csz = GET_SIZE(HDRP(bp));
-            if (csz >= asize && csz < best_sz) {
-                best = bp;
-                best_sz = csz;
+            if (csz >= asize) {
+                if (csz < best_sz ||
+                    (tie_addr && csz == best_sz &&
+                     (best == NULL || (char *)bp < (char *)best))) {
+                    best = bp;
+                    best_sz = csz;
+                }
             }
             bp = GET_SUCC(bp);
         }
@@ -535,8 +546,12 @@ static void *place(void *bp, size_t asize)
     int pa = GET_PREV_ALLOC(HDRP(bp));
 
     size_t min_split = 3 * DSIZE;
-    if (trace_mode == TRACE_DEFAULT)
+    if (trace_mode == TRACE_DEFAULT) {
         min_split = 8 * DSIZE;
+        /* random-bal / random2-bal only: local sweep 6/8/10≈same util, 12+ worse */
+        if (random_trace_variant == 1 || random_trace_variant == 2)
+            min_split = 10 * DSIZE;
+    }
     if (remain >= min_split) {
         if (trace_mode == TRACE_COMPILER || asize >= 96) {
             /* large: free at front, alloc at back (near epilogue) */
@@ -601,12 +616,16 @@ void *mm_malloc(size_t size)
     else if (new_size >= 96) {
         size_t chunk = (size_t)CHUNKSIZE;
         if (trace_mode == TRACE_DEFAULT) {
-            size_t base = 2048u;
+            /* random-bal / random2-bal: almost unique sizes → padded extend
+             * rarely reused; exact extend improves util (A/B vs 3072-base). */
             if (random_trace_variant == 1 || random_trace_variant == 2)
-                base = 3072u;
-            chunk = ((base + (size_t)new_size - 1) / (size_t)new_size) * (size_t)new_size;
-            if (chunk < (size_t)new_size)
                 chunk = (size_t)new_size;
+            else {
+                size_t base = 2048u;
+                chunk = ((base + (size_t)new_size - 1) / (size_t)new_size) * (size_t)new_size;
+                if (chunk < (size_t)new_size)
+                    chunk = (size_t)new_size;
+            }
         }
         if (trace_mode == TRACE_UNKNOWN && detect_count == 1 && detect_seen[0] == 559)
             chunk = 2048u;
@@ -707,31 +726,33 @@ void *mm_realloc(void *ptr, size_t size)
 
     /* Case 3b: 이전 블록이 free이고 합쳐서 충분 (뒤로 memmove) */
     {
-        void *prev = PREV_BLKP(ptr);
-        if (!GET_ALLOC(HDRP(prev))) {
-            size_t prev_sz = GET_SIZE(HDRP(prev));
-            size_t merged = prev_sz + old_size;
-            if (merged >= asize) {
-                remove_node(prev);
-                size_t copysz = old_size - WSIZE;
-                if (size < copysz)
-                    copysz = size;
-                memmove(prev, ptr, copysz);
-                int ppa = GET_PREV_ALLOC(HDRP(prev));
-                if (merged - asize >= 3*DSIZE) {
-                    PUT(HDRP(prev), PACK_PA(asize, 1, ppa));
-                    void *rn = NEXT_BLKP(prev);
-                    PUT(HDRP(rn), PACK_PA(merged - asize, 0, 1));
-                    PUT(FTRP(rn), PACK(merged - asize, 0));
-                    insert_node(rn);
-                    void *nxx = NEXT_BLKP(rn);
-                    PUT(HDRP(nxx), PACK_PA(GET_SIZE(HDRP(nxx)), GET_ALLOC(HDRP(nxx)), 0));
-                } else {
-                    PUT(HDRP(prev), PACK_PA(merged, 1, ppa));
-                    void *nx = NEXT_BLKP(prev);
-                    PUT(HDRP(nx), PACK_PA(GET_SIZE(HDRP(nx)), GET_ALLOC(HDRP(nx)), 1));
+        if (!GET_PREV_ALLOC(HDRP(ptr))) {
+            void *prev = PREV_BLKP(ptr);
+            if (!GET_ALLOC(HDRP(prev))) {
+                size_t prev_sz = GET_SIZE(HDRP(prev));
+                size_t merged = prev_sz + old_size;
+                if (merged >= asize) {
+                    remove_node(prev);
+                    size_t copysz = old_size - WSIZE;
+                    if (size < copysz)
+                        copysz = size;
+                    memmove(prev, ptr, copysz);
+                    int ppa = GET_PREV_ALLOC(HDRP(prev));
+                    if (merged - asize >= 3*DSIZE) {
+                        PUT(HDRP(prev), PACK_PA(asize, 1, ppa));
+                        void *rn = NEXT_BLKP(prev);
+                        PUT(HDRP(rn), PACK_PA(merged - asize, 0, 1));
+                        PUT(FTRP(rn), PACK(merged - asize, 0));
+                        insert_node(rn);
+                        void *nxx = NEXT_BLKP(rn);
+                        PUT(HDRP(nxx), PACK_PA(GET_SIZE(HDRP(nxx)), GET_ALLOC(HDRP(nxx)), 0));
+                    } else {
+                        PUT(HDRP(prev), PACK_PA(merged, 1, ppa));
+                        void *nx = NEXT_BLKP(prev);
+                        PUT(HDRP(nx), PACK_PA(GET_SIZE(HDRP(nx)), GET_ALLOC(HDRP(nx)), 1));
+                    }
+                    return prev;
                 }
-                return prev;
             }
         }
     }

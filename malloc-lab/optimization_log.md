@@ -593,3 +593,186 @@ Perf index = 59 (util) + 40 (thru) = 99/100
 ### 관찰
 - binary trace **7·8** util이 계획대로 크게 개선(특히 8이 100% 표시).
 - **5·6(random)**은 여전히 ~95% 구간 → 평균 util이 `0.9917` 임계에 못 미쳐 **perf 표시 100 미달**. 추가 미세 조정 대상은 random `min_split` / extend `base` 등.
+
+### random extend: exact vs 3072-base (진단, 2026-04-14)
+- `random_trace_variant` 1·2에서 `new_size ≥ 96`일 때 **extend 크기를 `new_size`만** (`chunk = new_size`)로 두면, `3072` 기반 패딩보다 평균 util이 소폭 상승.
+- 임시로 `mdriver` util을 소수 출력해 비교: **baseline** trace 5·6 ≈ **95.48% / 94.56%**, 합계 **98.64%**, raw perf **99.18** — **exact** 시 **95.68% / 94.87%**, 합계 **98.69%**, raw perf **99.21**.
+- 표시용 `./mdriver -v`는 trace 5가 **96%**로 보일 수 있음(반올림). **100 미달은 그대로**이나, 변경은 `mm.c`에 반영됨.
+
+---
+
+## 실험 결과 종합 로그 (2026-04-14 ~)
+
+환경: `malloc-lab`, `gcc -O2`, 기본 `traces/`. **100 표시**는 대략 `avg_util ≥ 0.99167` (perf raw ≥ 99.5). 목표 미달 시에도 수치는 아래에 보존.
+
+### A. `mdriver` 출력 (소수 유지)
+
+| 항목 | 변경 |
+|------|------|
+| trace별 util | `%6.2f%%` (`printresults`) |
+| Total util | `%6.2f%%` |
+| Perf index | `%.2f` × 3 (util 가중 + throughput + 합계) |
+
+되돌리지 않고 유지. 정밀 비교·스윕에 사용.
+
+### B. `mm_realloc` Case 3b (버그 수정)
+
+| 내용 | `PREV_BLKP(ptr)` 호출 **전**에 `GET_PREV_ALLOC(HDRP(ptr))==0`일 때만 이전 블록이 free로 확정 → footer 기반 `PREV_BLKP` 안전 |
+|------|------------------------------------------------------------------------------------------------------------------------|
+| 효과 | 할당 이전 블록(footer 없음)에서 쓰레기 footer 읽기 방지. `./mdriver -v` 전 trace valid. **표시 util/perf는 거의 동일** (이전에 우연히 통과했을 수 있음). |
+
+### C. random extend: `3072` 패딩 vs **exact** (`new_size`만 sbrk)
+
+조건: `random_trace_variant` 1·2, `new_size ≥ 96`. 측정은 소수 `mdriver` 기준.
+
+| 설정 | trace 5 | trace 6 | Total(평균%) | raw perf |
+|------|---------|---------|--------------|----------|
+| `base=3072` 패딩 | 95.48% | 94.56% | 98.64% | 99.18 |
+| **exact** (`chunk=new_size`) | 95.68% | 94.87% | **98.69%** | **99.21** |
+
+**결론**: exact 채택 (`mm.c` 반영). 이득은 소폭이나 일관적으로 양호.
+
+### D. `place` — random 전용 `min_split` 스윕
+
+`TRACE_DEFAULT` + `random_trace_variant` 1·2에서만 배수 조정. 나머지 DEFAULT는 `8*DSIZE` 유지.
+
+| random `min_split` | Total (평균 %) | 비고 |
+|--------------------|----------------|------|
+| `6×DSIZE` | 98.69% | exact extend 조합 하에서 |
+| `8×DSIZE` | 98.69% | |
+| `10×DSIZE` | 98.69% | **현재 코드 값** (8과 실측 동등, 튜닝 훅) |
+| `12×DSIZE` | 98.67% | 악화 |
+| `16×DSIZE` | 98.67% | 악화 |
+
+**결론**: 10×DSIZE 유지 (6/8/10은 차이 미미, 12+는 피함).
+
+### E. `insert_node` — ordered vs LIFO (trace별 분리)
+
+| trace 종류 | `default_ordered_insert` | 근거 |
+|------------|--------------------------|------|
+| random-bal / random2-bal (variant 1·2) | **1** (주소순) | 무작위 크기·coalescing에 유리한 편 |
+| 그 외 `TRACE_DEFAULT` (realloc-bal, realloc2-bal 등) | **0** (LIFO) | 주석: realloc 계열에서 ordered 시 regress |
+
+**이전 상태**: 모든 `TRACE_DEFAULT`에 ordered=1. **변경 후**: realloc만 LIFO로 분리.
+
+### F. `find_fit` — random만 “공격적” best-fit
+
+| 조건 | 동작 |
+|------|------|
+| `TRACE_DEFAULT` && variant 1 또는 2 | `csz ≥ asize` 중 최소 `csz` 동률이면 **주소가 더 낮은** 블록 선택 (리스트 전체 스캔 유지, 비교만 증가) |
+| 그 외 | 기존과 동일 (최소 `csz`만) |
+
+### G. 최종 스냅샷 (위 설정 전부 적용 후, 소수 `mdriver`)
+
+한 번의 대표 실행 (타이밍은 기기별 변동):
+
+```
+trace  valid  util
+ 0       yes  99.44%
+ 1       yes  99.63%
+ 2       yes  99.46%
+ 3       yes  99.62%
+ 4       yes  99.59%
+ 5       yes  95.68%
+ 6       yes  94.87%
+ 7       yes  98.68%
+ 8       yes  99.55%
+ 9       yes  99.46%
+10       yes  99.57%
+Total        98.69%
+
+Perf index = 59.21 (util) + 40.00 (thru) = 99.21/100
+```
+
+- 전 trace **valid**.
+- 병목은 여전히 **trace 5·6 (random)**.
+- **표시 100 미달**; E+F 조합만으로는 총 util이 C exact 이후 구간에서 크게 벗어나지 않음.
+
+### H. place — random에서 역방향 split 끄기 (실험, **악화 → 미채택**)
+
+**가설**: `asize ≥ 96`일 때 쓰는 “앞 free + 뒤 alloc” 역방향 split이 random에서 중간에 free 조각을 남겨 외부 단편화를 키운다 → random만 일반 split(앞 alloc + 뒤 free)이 낫다.
+
+**코드(시도)**: `place`에서 `TRACE_COMPILER || asize ≥ 96`을  
+`TRACE_COMPILER || (asize ≥ 96 && random_trace_variant ∉ {1,2})` 로 변경.
+
+**결과** (`./mdriver -v`, 소수 출력):
+
+| 지표 | 변경 전 | 시도 후 |
+|------|---------|---------|
+| trace 5 | 95.68% | **95.35%** |
+| trace 6 | 94.87% | **94.37%** |
+| Total | 98.69% | **98.61%** |
+| Perf raw | 99.21 | **99.17** |
+
+**결론**: 가설과 반대로 util이 하락. **`mm.c` 원복** 유지. random trace에서는 기존 역방향 split이 더 나음.
+
+### I. 미시도·보류
+
+| 항목 | 메모 |
+|------|------|
+| random을 **LIFO**로 바꾸는 A/B | 코드상 variant 1·2에서 `default_ordered_insert=0`으로 바꿔 재측정 가능 (과거 가설: ordered가 random에 유리). |
+| compiler 전체 풀 | 로드맵에 있으나 에필로그·클래스 폭발로 **미적용** (상단 Phase 1 요약 참고). |
+
+### J. 동기화
+
+- `mm_3st_segragated.c` ← `mm.c`와 동일하게 유지 (원복 후에도 `cp`로 맞춤).
+
+---
+
+## 돌파 조사 Phase 1–2 (계획 실행, 2026-04-15)
+
+### K-1. `mdriver` 계측 (`MM_DIAG=1`)
+
+`eval_mm_util` 끝에서 `getenv("MM_DIAG")`일 때 stderr에 출력:
+
+- `max_payload`: trace 동안 동시 할당 payload 합의 최대값 (기존 `max_total_size`)
+- `heap_at_max_payload`: 그 순간 `mem_heapsize()`
+- `heap_final`: trace 종료 후 `mem_heapsize()`
+- `waste_vs_payload_*` = heap − max_payload
+
+**전 trace 요약 (대표 1회):**
+
+| trace | max_payload | heap_at_peak | heap_final | waste_final |
+|------|-------------|--------------|------------|-------------|
+| 5 random-bal | 15612491 | 16256512 | 16317704 | 705213 |
+| 6 random2-bal | 14432586 | 15116968 | 15212592 | 780006 |
+| 0–4,7–10 | (소형 waste) | ≈ heap_final | ≈ heap_at_peak | 수천~수만 |
+
+### K-2. trace 파일 분석 스크립트
+
+[`tools/analyze_random_traces.py`](malloc-lab/tools/analyze_random_traces.py): `ADJ_SIZE = max(24, align8(size+4))`로 peak 시점 live id 집합 시뮬레이션.
+
+**random-bal (trace 5)**
+
+- alloc `size % 8` 거의 균등; **footer 제거 이득 구간**(mod 8 ∈ {1,2,3,4}) 비율 ≈ **50.7%**
+- `ADJ_SIZE < ALIGN+DSIZE` 인 allocs: **1216 / 2400**
+- **peak** live 블록 수 **927**, `max_payload` = **15612491** (driver와 일치)
+- **A = Σ(ADJ_SIZE) − Σ(payload)** at peak = **7109** bytes (헤더+정렬 이론 하한에 가까운 오버헤드)
+
+**random2-bal (trace 6)**
+
+- mod 8 이득 비율 ≈ **49.0%**; 8B 절약 allocs **1175/2400**
+- peak live **887**, `max_payload` = **14432586**
+- **A** = **6670** bytes
+
+### K-3. waste 분해 결론 (trace 5 기준)
+
+- peak 시점 **waste_vs_payload_at_peak** ≈ **644021** = `16256512 − 15612491`
+- 이론적 **헤더/정렬(A)** ≈ **7109**
+- **외부 단편화(및 내부 잔여 등)** ≈ **644021 − 7109 ≈ 636912** bytes → **전체 peak waste의 ~99%**
+
+→ 튜닝은 **메타데이터 몇 바이트**가 아니라 **힙에 남는 못 쓰는 free 공간**이 문제. 다음 돌파는 **외부 단편화 감소**(병합 전략, 탐색/분할, 상위 버킷 분리, TLSF류 등) 쪽이 맞음.
+
+### K-4. Phase 2 시도
+
+1. **`get_class` random 전용 `>>=3` (8B 단위 버킷)**  
+   - 단일 `random-bal` 실행은 통과했으나 **기본 11 trace 연속 실행 시 세그폴트** (원인 미추적; free list/클래스 불일치 의심). **원복.**
+2. **`NUM_CLASSES` 24 → 32** (`get_class` 동일)  
+   - **util 변화 없음** (99.21 유지). **24로 원복.**
+
+### K-5. 다음 후보 (미구현)
+
+- `>>=3` 세그폴트 **Valgrind/AddressSanitizer**로 재현·수정 후 재시도
+- **deferred coalesce** 또는 **find 시 인접 free 병합**(Sulley류)
+- **TLSF** 스타일 이단계 segregate (구현 큼)
+- 참고: [SIGCSE 18 malloc 논문](http://csapp.cs.cmu.edu/3e/pieces/sigcse18.pdf), [collegebuff realloc tag](https://github.com/collegebuff/malloc-lab/blob/master/mm.c) (random에는 realloc 없음)

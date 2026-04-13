@@ -347,7 +347,7 @@ int main(int argc, char **argv)
 	}
 	
 	perfindex = (p1 + p2)*100.0;
-	printf("Perf index = %.0f (util) + %.0f (thru) = %.0f/100\n",
+	printf("Perf index = %.2f (util) + %.2f (thru) = %.2f/100\n",
 	       p1*100, 
 	       p2*100, 
 	       perfindex);
@@ -705,6 +705,8 @@ static double eval_mm_util(trace_t *trace, int tracenum, range_t **ranges)
     int total_size = 0;
     char *p;
     char *newp, *oldp;
+    /* MM_DIAG=1: payload high-water-mark vs heap (see optimization_log breakthrough section) */
+    size_t heap_at_max_payload = 0;
 
     /* initialize the heap and the mm malloc package */
     mem_reset_brk();
@@ -730,8 +732,10 @@ static double eval_mm_util(trace_t *trace, int tracenum, range_t **ranges)
 	    total_size += size;
 	    
 	    /* Update statistics */
-	    max_total_size = (total_size > max_total_size) ?
-		total_size : max_total_size;
+	    if (total_size > max_total_size) {
+		max_total_size = total_size;
+		heap_at_max_payload = mem_heapsize();
+	    }
 	    break;
 
 	case REALLOC: /* mm_realloc */
@@ -752,8 +756,10 @@ static double eval_mm_util(trace_t *trace, int tracenum, range_t **ranges)
 	    total_size += (newsize - oldsize);
 	    
 	    /* Update statistics */
-	    max_total_size = (total_size > max_total_size) ?
-		total_size : max_total_size;
+	    if (total_size > max_total_size) {
+		max_total_size = total_size;
+		heap_at_max_payload = mem_heapsize();
+	    }
 	    break;
 
         case FREE: /* mm_free */
@@ -773,6 +779,16 @@ static double eval_mm_util(trace_t *trace, int tracenum, range_t **ranges)
 	    app_error("Nonexistent request type in eval_mm_util");
 
         }
+    }
+
+    if (getenv("MM_DIAG")) {
+	size_t heap_final = mem_heapsize();
+	fprintf(stderr,
+		"[MM_DIAG] trace %2d: max_payload=%d heap_at_max_payload=%zu heap_final=%zu "
+		"waste_vs_payload_final=%zd waste_vs_payload_at_peak=%zd\n",
+		tracenum, max_total_size, heap_at_max_payload, heap_final,
+		(ssize_t)heap_final - (ssize_t)max_total_size,
+		(ssize_t)heap_at_max_payload - (ssize_t)max_total_size);
     }
 
     return ((double)max_total_size / (double)mem_heapsize());
@@ -931,7 +947,7 @@ static void printresults(int n, stats_t *stats)
 	   "trace", " valid", "util", "ops", "secs", "Kops");
     for (i=0; i < n; i++) {
 	if (stats[i].valid) {
-	    printf("%2d%10s%5.0f%%%8.0f%10.6f%6.0f\n", 
+	    printf("%2d%10s%6.2f%%%8.0f%10.6f%6.0f\n", 
 		   i,
 		   "yes",
 		   stats[i].util*100.0,
@@ -955,7 +971,7 @@ static void printresults(int n, stats_t *stats)
 
     /* Print the aggregate results for the set of traces */
     if (errors == 0) {
-	printf("%12s%5.0f%%%8.0f%10.6f%6.0f\n", 
+	printf("%12s%6.2f%%%8.0f%10.6f%6.0f\n", 
 	       "Total       ",
 	       (util/n)*100.0,
 	       ops, 
