@@ -766,13 +766,36 @@ Perf index = 59.21 (util) + 40.00 (thru) = 99.21/100
 ### K-4. Phase 2 시도
 
 1. **`get_class` random 전용 `>>=3` (8B 단위 버킷)**  
-   - 단일 `random-bal` 실행은 통과했으나 **기본 11 trace 연속 실행 시 세그폴트** (원인 미추적; free list/클래스 불일치 의심). **원복.**
+   - 초기: 단일 `random-bal`은 통과, **11 trace 연속 시 세그폴트** → fingerprint 직전까지는 `>>=4` 리스트에 넣었다가 이후 `>>=3`으로 `remove_node`하면 **버킷 불일치**.  
+   - **수정**: variant 1·2 확정 직후 `rehash_seg_lists_after_random_variant()`로 전 free 블록을 모아 `insert_node` 재배치 (현재 `mm.c`에 반영).  
+   - **측정**: `./mdriver -v` 정상, **util·Perf는 `>>=4` 단독과 동일** (trace 5·6 각 95.68% / 94.87%, Perf **99.21**). 세분화만으로는 이 구현에서 이득 없음.
 2. **`NUM_CLASSES` 24 → 32** (`get_class` 동일)  
    - **util 변화 없음** (99.21 유지). **24로 원복.**
 
-### K-5. 다음 후보 (미구현)
+### K-5. 다음 후보 (미구현·보류)
 
-- `>>=3` 세그폴트 **Valgrind/AddressSanitizer**로 재현·수정 후 재시도
-- **deferred coalesce** 또는 **find 시 인접 free 병합**(Sulley류)
 - **TLSF** 스타일 이단계 segregate (구현 큼)
 - 참고: [SIGCSE 18 malloc 논문](http://csapp.cs.cmu.edu/3e/pieces/sigcse18.pdf), [collegebuff realloc tag](https://github.com/collegebuff/malloc-lab/blob/master/mm.c) (random에는 realloc 없음)
+
+### K-6. Deferred coalesce / find 시 인접 병합 (Sulley류, 시도 후 원복)
+
+**목표**: K-3 결론(외부 단편화)에 맞춰, random-bal / random2-bal에서만 free 시 즉시 병합을 미루고 `malloc`의 `place` 직전에 인접 free를 물리 병합.
+
+**구현 요약**
+
+- `lazy_adjacent_coalesce`: fingerprint variant 1·2에서만 1.  
+- `mm_free`: `insert_node`만 (또는 분기).  
+- `place`: `remove_node` 후 `coalesce_merge_only`를 **연속 free 소진까지 반복** (한 호출당 이웃 1스텝만 합치는 기존 `coalesce`와의 괴리 보정).  
+- `find_fit`: 조각 단독 크기 `< asize`일 때 **물리 연속 free run** 길이를 합산해 적합 판단; run head가 `get_class(asize)`보다 낮은 버킷에만 있으면 **클래스 0부터 스캔** 또는 **2-pass**(idx..끝 후 `best==NULL`이면 0..idx−1).
+
+**관찰**
+
+| 이슈 | 내용 |
+|------|------|
+| 병합 깊이 | run 합산은 “연속 전체”인데 `coalesce_merge_only` 한 번은 이웃 1칸만 → `place`에서 `csize < asize` 언더플로 가능. **전체 병합 루프**로만 안전. |
+| `find_fit` 비용 | 저버킷 전역 스캔 시 random trace **Kops 급락** (~9k → ~1.5k 수준). |
+| 2-pass (`best==NULL`만 저버킷) | 이미 상위 버킷에서 “덜 좋은” 블록을 고르면 저버킷을 안 돌아 **util 추가 악화** (Perf ~99.12). |
+
+**결과**: full lazy + 보강 `find_fit` 조합은 **util·처리량 모두 기존(99.21) 대비 열위** → **코드 전면 원복**, 즉시 `coalesce` 경로 유지. 현재 세그리스트 + 단계적 `coalesce` 구조에서는 Sulley류가 비용 대비 이득 없음.
+
+**동기화**: 원복 후에도 `mm_3st_segragated.c` ← `cp mm.c` 유지.
