@@ -43,25 +43,39 @@ team_t team = {
 
 #define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
 
-# define WSIZE 4
-# define DSIZE 8
-# define CHUNKSIZE (1<<12) // 4KB. 비트 시프트 연산자 1을 왼쪽으로 12칸 민다 -> 1 0000 0000 0000
+#define WSIZE 4
+#define DSIZE 8
+#define CHUNKSIZE (1<<12) // 4KB. 비트 시프트 연산자 1을 왼쪽으로 12칸 민다 -> 1 0000 0000 0000
 
-# define MAX(x, y) ((x) > (y) ? (x) : (y)) // 삼항 연산자 (조건식) ? 참 : 거짓
+#define MAX(x, y) ((x) > (y) ? (x) : (y)) // 삼항 연산자 (조건식) ? 참 : 거짓
 
-# define PACK(size, alloc) ((size) | (alloc)) // boundary tag에 들어갈 값을 만든다
+#define PACK(size, alloc) ((size) | (alloc)) // boundary tag에 들어갈 값을 만든다
 
-# define GET(p) (*(unsigned int *)(p)) // unsigned int는 0 이상, p를 unsigned int *로 바꾼 뒤 역참조하면, 그 주소에서 unsigned int 하나(보통 4바이트)를 읽는다.
-# define PUT(p, val) ((*(unsigned int *)(p)) = (val))
+#define GET(p) (*(unsigned int *)(p)) // unsigned int는 0 이상, p를 unsigned int *로 바꾼 뒤 역참조하면, 그 주소에서 unsigned int 하나(보통 4바이트)를 읽는다.
+#define PUT(p, val) ((*(unsigned int *)(p)) = (val))
 
-# define GET_SIZE(p) (GET(p) & ~0x7) // ~0x7 = 1111 1000, p로는 HDRP(bp) 나 FTRP(bp)가 들어갈 수 있다
-# define GET_ALLOC(p) (GET(p) & 0x1)
+#define GET_SIZE(p) (GET(p) & ~0x7) // ~0x7 = 1111 1000, p로는 HDRP(bp) 나 FTRP(bp)가 들어갈 수 있다
+#define GET_ALLOC(p) (GET(p) & 0x1)
 
-# define HDRP(bp) ((char *)(bp) - WSIZE)
-# define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
+#define HDRP(bp) ((char *)(bp) - WSIZE)
+#define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
 
-# define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)))
-# define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(HDRP(bp) - WSIZE))
+#define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)))
+#define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(HDRP(bp) - WSIZE))
+
+#define PRED_PTR(bp) ((char *)(bp))
+#define SUCC_PTR(bp) ((char *)(bp) + DSIZE)
+#define GET_PRED(bp)  (*(char **)(PRED_PTR(bp)))
+#define GET_SUCC(bp)  (*(char **)(SUCC_PTR(bp)))
+#define SET_PRED(bp, p) (*(char **)(PRED_PTR(bp)) = (p))
+#define SET_SUCC(bp, p) (*(char **)(SUCC_PTR(bp)) = (p))
+
+/* 버킷 개수와 크기 경계 */
+#define NUM_CLASSES 20
+
+static char *seg_lists[NUM_CLASSES];
+
+
 
 /* 
 [함수 프로로타입 선언]
@@ -86,6 +100,37 @@ static void *find_fit(size_t asize);
 // void *bp 할당할 블록의 bp, asize 할당할 크기. 반환값 없음
 static void place(void *bp, size_t asize);
 
+/* 크기 size인 블록이 속할 클래스 인덱스 반환 */
+static int get_class(size_t size) {
+    int idx = 0;
+    size >>= 4;  /* 최소 블록 크기 16 = 2^4 */
+    while (size > 1 && idx < NUM_CLASSES - 1) {
+        size >>= 1;
+        idx++;
+    }
+    return idx;
+}
+/* 클래스: [16-31], [32-63], [64-127], ..., [2^23-∞] */
+
+/* LIFO */
+static void insert_node(void *bp) {
+    int idx = get_class(GET_SIZE(HDRP(bp)));
+    char *head = seg_lists[idx];
+    SET_PRED(bp, NULL);
+    SET_SUCC(bp, head);
+    if (head) SET_PRED(head, bp);
+    seg_lists[idx] = bp;
+}
+
+static void remove_node(void *bp) {
+    int idx = get_class(GET_SIZE(HDRP(bp)));
+    char *pred = GET_PRED(bp);
+    char *succ = GET_SUCC(bp);
+    if (pred) SET_SUCC(pred, succ);
+    else seg_lists[idx] = succ;
+    if (succ) SET_PRED(succ, pred);
+}
+
 /*
 char *p;
 if ((p = mem_sbrk(4*WSIZE)) == (void *)-1)
@@ -97,6 +142,7 @@ if ((p = mem_sbrk(4*WSIZE)) == (void *)-1)
  */
 int mm_init(void)
 {   char *p;
+    for (int i=0; i<NUM_CLASSES; i++) seg_lists[i] = NULL;
     if ((p = mem_sbrk(4*WSIZE)) == (void *) - 1) // 대입이 먼저 일어나고 비교가 일어남 -> p에 먼저 값이 들어감
         return -1;
     /* 인자 val 위치에 16진수, 10진수, PACK 사용하는 방법 존재 */
@@ -134,77 +180,74 @@ static void *extend_heap(size_t words)
 
 static void *coalesce(void *bp)
 {
-    size_t cur_size = GET_SIZE(HDRP(bp));
+    size_t size = GET_SIZE(HDRP(bp));
     size_t prev_size = GET_SIZE(HDRP(PREV_BLKP(bp)));
     size_t next_size = GET_SIZE(HDRP(NEXT_BLKP(bp)));
     
     // AA
     if (GET_ALLOC(HDRP(PREV_BLKP(bp))) && GET_ALLOC(HDRP(NEXT_BLKP(bp))))
     {
-        return bp;
+
     }
     // AF
-    if (GET_ALLOC(HDRP(PREV_BLKP(bp))) && !(GET_ALLOC(HDRP(NEXT_BLKP(bp)))))
+    else if (GET_ALLOC(HDRP(PREV_BLKP(bp))) && !(GET_ALLOC(HDRP(NEXT_BLKP(bp)))))
     {   
-        PUT(HDRP(bp), PACK(cur_size + next_size, 0));
-        PUT(FTRP(bp), PACK(cur_size + next_size, 0));
-        return bp;
+        remove_node(NEXT_BLKP(bp));
+        size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
+        PUT(HDRP(bp), PACK(size, 0));
+        PUT(FTRP(bp), PACK(size, 0));
+
     }
     // FA
-    if (!(GET_ALLOC(HDRP(PREV_BLKP(bp)))) && GET_ALLOC(HDRP(NEXT_BLKP(bp))))
+    else if (!(GET_ALLOC(HDRP(PREV_BLKP(bp)))) && GET_ALLOC(HDRP(NEXT_BLKP(bp))))
     {
-        PUT(FTRP(bp), PACK(prev_size + cur_size, 0));
-        PUT(HDRP(PREV_BLKP(bp)), PACK(prev_size + cur_size, 0));
-        return PREV_BLKP(bp);
+        remove_node(PREV_BLKP(bp));
+        size += prev_size;
+        PUT(FTRP(bp), PACK(size, 0));
+        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+        bp = PREV_BLKP(bp);
     }
     // FF
-    if (!(GET_ALLOC(HDRP(PREV_BLKP(bp)))) && !(GET_ALLOC(HDRP(NEXT_BLKP(bp)))))
+    else if (!(GET_ALLOC(HDRP(PREV_BLKP(bp)))) && !(GET_ALLOC(HDRP(NEXT_BLKP(bp)))))
     {
-        PUT(HDRP(PREV_BLKP(bp)), PACK(prev_size + cur_size + next_size, 0));
-        PUT(FTRP(NEXT_BLKP(bp)), PACK(prev_size + cur_size + next_size, 0));
-        return PREV_BLKP(bp);
+        remove_node(PREV_BLKP(bp));
+        remove_node(NEXT_BLKP(bp));
+        size += prev_size + next_size;
+        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
+        PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
+        bp = PREV_BLKP(bp);
     }
+    insert_node(bp);
+    return bp;
 }
 
-static void *find_fit(size_t asize)
-{
-    void *bp = NEXT_BLKP(heap_listp);
-    while(GET_SIZE(HDRP(bp)) != 0)
-    {
-        if (GET_ALLOC(HDRP(bp)) == 0)
-        {
-            if (GET_SIZE(HDRP(bp)) >= asize)
-            {
-                return bp;
-            }
+static void *find_fit(size_t asize) {
+    int idx = get_class(asize);
+    for (int i = idx; i < NUM_CLASSES; i++) {
+        char *bp = seg_lists[i];
+        while (bp) {
+            if (GET_SIZE(HDRP(bp)) >= asize) return bp;
+            bp = GET_SUCC(bp);
         }
-        bp = NEXT_BLKP(bp);
     }
-    return NULL;    
-    
+    return NULL;
 }
 
 static void place(void *bp, size_t asize) 
-{   
-    // split 조건: 남는 공간이 16 이상 / 남는 공간: 현재 블록 크기 - asize / split은 어떻게 - 쪼개는 지점? 나누는 방법?
-    if ((GET_SIZE(HDRP(bp)) - asize) >= 4*WSIZE)
-    {
-        size_t before_size = GET_SIZE(HDRP(bp));
-        // 새 헤더
-        PUT(HDRP(bp), PACK(asize, 1));
-        // 새 푸터
-        PUT(FTRP(bp), PACK(asize, 1));
-        // split 뒤 새 헤더
-        PUT(HDRP(NEXT_BLKP(bp)), PACK(before_size - asize, 0));
-        // split 뒤 새 푸터
-        PUT(FTRP(NEXT_BLKP(bp)), PACK(before_size - asize, 0));
-    }
-    else
-    {
-        // 기존 헤더와 푸터만 업데이트
-        PUT(HDRP(bp), PACK(GET_SIZE(HDRP(bp)), 1));
-        PUT(FTRP(bp), PACK(GET_SIZE(HDRP(bp)), 1));
-    }
+{
+size_t csize = GET_SIZE(HDRP(bp));
+remove_node(bp);
+if (csize - asize >= 3*DSIZE) {  /* 최소 24 */
+    PUT(HDRP(bp), PACK(asize, 1));
+    PUT(FTRP(bp), PACK(asize, 1));
+    void *nb = NEXT_BLKP(bp);
+    PUT(HDRP(nb), PACK(csize - asize, 0));
+    PUT(FTRP(nb), PACK(csize - asize, 0));
+    insert_node(nb);
+} else {
+    PUT(HDRP(bp), PACK(csize, 1));
+    PUT(FTRP(bp), PACK(csize, 1));
+}
 }
 
 /* 
@@ -249,37 +292,73 @@ void mm_free(void *ptr)
  */
 void *mm_realloc(void *ptr, size_t size)
 {
-    if (ptr == NULL)
-        return mm_malloc(size);
-    if (size == 0) {
-        mm_free(ptr);
-        return NULL;
-    }
+    if (ptr == NULL) return mm_malloc(size);
+    if (size == 0) {mm_free(ptr); return NULL;}
 
     size_t asize = ALIGN(size) + DSIZE;
     size_t old_size = GET_SIZE(HDRP(ptr));
 
+    /* Case 1: 현재 블록으로 충분 (shrink 포함)*/
     if (old_size >= asize) {
-        place(ptr, asize);
+        /* shrink 시 자투리 >= 16이면 split*/
+        if (old_size - asize >= 3*DSIZE)
+        {
+            PUT(HDRP(ptr), PACK(asize, 1));
+            PUT(FTRP(ptr), PACK(asize, 1));
+            void *next = NEXT_BLKP(ptr);
+            PUT(HDRP(next), PACK(old_size - asize, 0));
+            PUT(FTRP(next), PACK(old_size - asize, 0));
+            coalesce(next);
+        }
         return ptr;
     }
 
-    size_t next_size = GET_SIZE(HDRP(NEXT_BLKP(ptr)));
-    size_t combined = old_size + next_size;
-
-    if (!GET_ALLOC(HDRP(NEXT_BLKP(ptr))) && combined >= asize) {
-        PUT(HDRP(ptr), PACK(combined, 1));
-        PUT(FTRP(ptr), PACK(combined, 1));
-        place(ptr, asize);
+    /* Case 2: 다음 블록이 에필로그면 그 자리에서 extend_heap */
+    void *next = NEXT_BLKP(ptr);
+    if (GET_SIZE(HDRP(next)) == 0) // epilogue
+    {
+        size_t need = asize - old_size;
+        if ((long)mem_sbrk(need) == -1) return NULL;
+        PUT(HDRP(ptr), PACK(asize, 1));
+        PUT(FTRP(ptr), PACK(asize, 1));
+        PUT(HDRP(NEXT_BLKP(ptr)), PACK(0, 1)); // 새 epilogue
         return ptr;
     }
 
+    /* Case 3: 다음 블록이 free이고 합쳐서 충분*/
+    if(!GET_ALLOC(HDRP(next)))
+    {
+        size_t combined = old_size + GET_SIZE(HDRP(next));
+        if (combined >= asize)
+        {
+            remove_node(next);
+            if (combined - asize >= 3*DSIZE)
+            {
+                PUT(HDRP(ptr), PACK(asize, 1));
+                PUT(FTRP(ptr), PACK(asize, 1));
+                void *nn = NEXT_BLKP(ptr);
+                PUT(HDRP(nn), PACK(combined - asize, 0));
+                PUT(FTRP(nn), PACK(combined - asize, 0));
+                insert_node(nn);
+            }
+            else
+            {
+                PUT(HDRP(ptr), PACK(combined, 1));
+                PUT(FTRP(ptr), PACK(combined, 1));
+            }
+            return ptr;
+        }
+    }
+
+    /* Case 4: fallback - malloc + copy + free */
     void *newptr = mm_malloc(size);
-    if (newptr == NULL)
-        return NULL;
-    memcpy(newptr, ptr, old_size - DSIZE);
+    if (newptr == NULL) return NULL;
+    size_t copy_size = old_size - DSIZE;
+    if (size < copy_size) copy_size = size;
+    memcpy(newptr, ptr, copy_size);
     mm_free(ptr);
     return newptr;
+    
 }
 
 

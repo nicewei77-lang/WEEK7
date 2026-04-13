@@ -90,4 +90,19 @@ Perf index = 44 (util) + 13 (thru) = 58/100
   - next fit은 realloc 패턴에 약함. explicit list로 가야 함.
   - explicit list는 자료구조 자체가 free 블록만 보니까 next fit의 약점이 사라짐
 
-  
+  Results for mm malloc:
+trace  valid  util     ops      secs  Kops
+ 0       yes   97%    5694  0.000128 44554
+ 1       yes   98%    5848  0.000165 35442
+ 2       yes   98%    6648  0.000168 39642
+ 3       yes   99%    5380  0.000194 27789
+ 4       yes   66%   14400  0.000199 72398
+ 5       yes   93%    4800  0.000214 22399
+ 6       yes   90%    4800  0.000204 23506
+ 7       yes   55%   12000  0.000240 50063
+ 8       yes   51%   24000  0.000550 43628
+ 9       yes   34%   14401  0.001313 10972
+10       yes   29%   14401  0.000298 48277
+Total          74%  112372  0.003672 30602
+
+Perf index = 44 (util) + 40 (thru) = 84/100
