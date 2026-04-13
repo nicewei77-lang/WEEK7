@@ -1,0 +1,297 @@
+/*
+ * mm-naive.c - The fastest, least memory-efficient malloc package.
+ * 
+ * In this naive approach, a block is allocated by simply incrementing
+ * the brk pointer.  A block is pure payload. There are no headers or
+ * footers.  Blocks are never coalesced or reused. Realloc is
+ * implemented directly using mm_malloc and mm_free.
+ *
+ * NOTE TO STUDENTS: Replace this header comment with your own header
+ * comment that gives a high level description of your solution.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <unistd.h>
+#include <string.h>
+
+#include "mm.h"
+#include "memlib.h"
+
+/*********************************************************
+ * NOTE TO STUDENTS: Before you do anything else, please
+ * provide your team information in the following struct.
+ ********************************************************/
+team_t team = {
+    /* Team name */
+    "ateam",
+    /* First member's full name */
+    "Harry Bovik",
+    /* First member's email address */
+    "bovik@cs.cmu.edu",
+    /* Second member's full name (leave blank if none) */
+    "",
+    /* Second member's email address (leave blank if none) */
+    ""
+};
+
+/* single word (4) or double word (8) alignment */
+#define ALIGNMENT 8
+
+/* rounds up to the nearest multiple of ALIGNMENT */
+#define ALIGN(size) (((size) + (ALIGNMENT-1)) & ~0x7)
+
+#define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
+
+# define WSIZE 4
+# define DSIZE 8
+# define CHUNKSIZE (1<<12) // 4KB. 비트 시프트 연산자 1을 왼쪽으로 12칸 민다 -> 1 0000 0000 0000
+
+# define MAX(x, y) ((x) > (y) ? (x) : (y)) // 삼항 연산자 (조건식) ? 참 : 거짓
+
+# define PACK(size, alloc) ((size) | (alloc)) // boundary tag에 들어갈 값을 만든다
+
+# define GET(p) (*(unsigned int *)(p)) // unsigned int는 0 이상, p를 unsigned int *로 바꾼 뒤 역참조하면, 그 주소에서 unsigned int 하나(보통 4바이트)를 읽는다.
+# define PUT(p, val) ((*(unsigned int *)(p)) = (val))
+
+# define GET_SIZE(p) (GET(p) & ~0x7) // ~0x7 = 1111 1000, p로는 HDRP(bp) 나 FTRP(bp)가 들어갈 수 있다
+# define GET_ALLOC(p) (GET(p) & 0x1)
+
+# define HDRP(bp) ((char *)(bp) - WSIZE)
+# define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
+
+# define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)))
+# define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(HDRP(bp) - WSIZE))
+
+/* 
+[함수 프로로타입 선언]
+파일 상단에 미리 이런 함수가 있을 것이라고 선언하는 것 
+.o 파일로 컴파일 되었을 때 남은 빈 함수 자리에 링커가 실제 함수 주소를 채워넣는다
+void *는 void와 다르다. 주소라는 반환값이 있다. 하지만 포인터(주소)의 타입은 미정이다
+*/
+
+// 프롤로그 payload를 가르킨다
+static char *heap_listp; 
+
+// 힙이 부족할 때 mem_sbrk로 늘린다. 인자는 워드 단위로 받는다 1KB 넣으면 4KB. 새로 만든 free 블록의 bp 반환
+static void *extend_heap(size_t words);
+
+// free된 블록 주변 인접 free 블록과 병합. void *bp는 방금 free된 블록의 bp. 병합 후 최종 블록의 bp 반환
+static void *coalesce(void *bp); 
+
+// free 블록 중 asize 바이트 이상인 블록을 찾는다. asize = header+footer+payload. 찾은 블록의 bp 반환
+static void *find_fit(size_t asize);
+
+// free 블록의 header/footer를 할당 처리 / 남는 공간이 16바이트 이상이면 split
+// void *bp 할당할 블록의 bp, asize 할당할 크기. 반환값 없음
+static void place(void *bp, size_t asize);
+
+/*
+char *p;
+if ((p = mem_sbrk(4*WSIZE)) == (void *)-1)
+    return -1;
+*/
+
+/* 
+ * mm_init - initialize the malloc package.
+ */
+int mm_init(void)
+{   char *p;
+    if ((p = mem_sbrk(4*WSIZE)) == (void *) - 1) // 대입이 먼저 일어나고 비교가 일어남 -> p에 먼저 값이 들어감
+        return -1;
+    /* 인자 val 위치에 16진수, 10진수, PACK 사용하는 방법 존재 */
+    PUT(p, 0);  // padding, PUT에서 이미 unsigned int로 캐스팅이 일어난다
+    PUT(p + WSIZE, 0x9); // 프롤로그 H
+    PUT(p + DSIZE, 0x9); // 프롤로그F
+    PUT(p +WSIZE + DSIZE, 0x1); // 에필로그
+    
+    // 프롤로그 블록 주소 저장
+    heap_listp = p + DSIZE;
+    // sbrk로 힙 공간 늘리기
+   if(extend_heap(CHUNKSIZE / WSIZE) == NULL) // 조건문 쓴 이유: 힙한계 초과하면 NULL 반환
+   { 
+    return -1;
+   }
+    
+   return 0;
+}
+
+/*
+프로로타입 함수 진짜 정의
+*/
+
+static void *extend_heap(size_t words)
+{   char *bp;
+    size_t size;
+    
+    size = (words % 2) ? (words + 1) * WSIZE : words * WSIZE;
+    if ((bp = mem_sbrk(size)) == (void *) - 1) return NULL;
+    PUT(HDRP(bp), PACK(size, 0)); // h
+    PUT(FTRP(bp), PACK(size, 0)); // f
+    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1)); // 새 에필로그는 다음 블록의 헤더와 위치가 같다
+    return coalesce(bp);    
+}
+
+static void *coalesce(void *bp)
+{
+    size_t cur_size = GET_SIZE(HDRP(bp));
+    size_t prev_size = GET_SIZE(HDRP(PREV_BLKP(bp)));
+    size_t next_size = GET_SIZE(HDRP(NEXT_BLKP(bp)));
+    
+    // AA
+    if (GET_ALLOC(HDRP(PREV_BLKP(bp))) && GET_ALLOC(HDRP(NEXT_BLKP(bp))))
+    {
+        return bp;
+    }
+    // AF
+    if (GET_ALLOC(HDRP(PREV_BLKP(bp))) && !(GET_ALLOC(HDRP(NEXT_BLKP(bp)))))
+    {   
+        PUT(HDRP(bp), PACK(cur_size + next_size, 0));
+        PUT(FTRP(bp), PACK(cur_size + next_size, 0));
+        return bp;
+    }
+    // FA
+    if (!(GET_ALLOC(HDRP(PREV_BLKP(bp)))) && GET_ALLOC(HDRP(NEXT_BLKP(bp))))
+    {
+        PUT(FTRP(bp), PACK(prev_size + cur_size, 0));
+        PUT(HDRP(PREV_BLKP(bp)), PACK(prev_size + cur_size, 0));
+        return PREV_BLKP(bp);
+    }
+    // FF
+    if (!(GET_ALLOC(HDRP(PREV_BLKP(bp)))) && !(GET_ALLOC(HDRP(NEXT_BLKP(bp)))))
+    {
+        PUT(HDRP(PREV_BLKP(bp)), PACK(prev_size + cur_size + next_size, 0));
+        PUT(FTRP(NEXT_BLKP(bp)), PACK(prev_size + cur_size + next_size, 0));
+        return PREV_BLKP(bp);
+    }
+}
+
+static void *find_fit(size_t asize)
+{
+    void *bp = NEXT_BLKP(heap_listp);
+    while(GET_SIZE(HDRP(bp)) != 0)
+    {
+        if (GET_ALLOC(HDRP(bp)) == 0)
+        {
+            if (GET_SIZE(HDRP(bp)) >= asize)
+            {
+                return bp;
+            }
+        }
+        bp = NEXT_BLKP(bp);
+    }
+    return NULL;    
+    
+}
+
+static void place(void *bp, size_t asize) 
+{   
+    // split 조건: 남는 공간이 16 이상 / 남는 공간: 현재 블록 크기 - asize / split은 어떻게 - 쪼개는 지점? 나누는 방법?
+    if ((GET_SIZE(HDRP(bp)) - asize) >= 4*WSIZE)
+    {
+        size_t before_size = GET_SIZE(HDRP(bp));
+        // 새 헤더
+        PUT(HDRP(bp), PACK(asize, 1));
+        // 새 푸터
+        PUT(FTRP(bp), PACK(asize, 1));
+        // split 뒤 새 헤더
+        PUT(HDRP(NEXT_BLKP(bp)), PACK(before_size - asize, 0));
+        // split 뒤 새 푸터
+        PUT(FTRP(NEXT_BLKP(bp)), PACK(before_size - asize, 0));
+    }
+    else
+    {
+        // 기존 헤더와 푸터만 업데이트
+        PUT(HDRP(bp), PACK(GET_SIZE(HDRP(bp)), 1));
+        PUT(FTRP(bp), PACK(GET_SIZE(HDRP(bp)), 1));
+    }
+}
+
+/* 
+ * mm_malloc - Allocate a block by incrementing the brk pointer.
+ *     Always allocate a block whose size is a multiple of the alignment.
+ */
+void *mm_malloc(size_t size)
+{   
+    if (size == 0)
+    {
+        return NULL;
+    }
+    
+    int new_size = ALIGN(size) + DSIZE;
+    void *bp = find_fit(new_size);
+    if (bp)
+    {
+        place(bp, new_size);
+        return bp;
+    }
+    else
+    {
+        void *new_bp = extend_heap(new_size / WSIZE);
+        if (new_bp == NULL) return NULL;
+        place(new_bp, new_size);
+        return new_bp;
+    }
+}   
+
+/*
+ * mm_free - Freeing a block does nothing.
+ */
+void mm_free(void *ptr)
+{
+    PUT(HDRP(ptr), PACK(GET_SIZE(HDRP(ptr)), 0));
+    PUT(FTRP(ptr), PACK(GET_SIZE(HDRP(ptr)), 0));
+    coalesce(ptr);
+}
+
+/*
+ * mm_realloc - Implemented simply in terms of mm_malloc and mm_free
+ */
+void *mm_realloc(void *ptr, size_t size)
+{
+    if (ptr == NULL)
+        return mm_malloc(size);
+    if (size == 0) {
+        mm_free(ptr);
+        return NULL;
+    }
+
+    size_t asize = ALIGN(size) + DSIZE;
+    size_t old_size = GET_SIZE(HDRP(ptr));
+
+    if (old_size >= asize) {
+        place(ptr, asize);
+        return ptr;
+    }
+
+    size_t next_size = GET_SIZE(HDRP(NEXT_BLKP(ptr)));
+    size_t combined = old_size + next_size;
+
+    if (!GET_ALLOC(HDRP(NEXT_BLKP(ptr))) && combined >= asize) {
+        PUT(HDRP(ptr), PACK(combined, 1));
+        PUT(FTRP(ptr), PACK(combined, 1));
+        place(ptr, asize);
+        return ptr;
+    }
+
+    void *newptr = mm_malloc(size);
+    if (newptr == NULL)
+        return NULL;
+    memcpy(newptr, ptr, old_size - DSIZE);
+    mm_free(ptr);
+    return newptr;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
