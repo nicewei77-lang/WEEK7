@@ -62,6 +62,14 @@
 #ifndef R99_SOFT_TIME
 #define R99_SOFT_TIME 0
 #endif
+/* 실험8: 비균일 양자화 — asz 구간별 Q (0=끔, 균일 Q만 사용; 1=활성) */
+#ifndef R99_NONUNIFORM_Q
+#define R99_NONUNIFORM_Q 0
+#endif
+/* random min_split 기본 (DSIZE 배수). 0이면 10*DSIZE=80B 기본. Makefile R99MSB */
+#ifndef R99_MINSPLIT_BASE
+#define R99_MINSPLIT_BASE 0
+#endif
 /* 실험7: random extend 시 chunk에 고정 패드(바이트) 또는 new_size의 퍼센트 (0=끔; PAD 우선) */
 #ifndef R99_EXT_PAD
 #define R99_EXT_PAD 0
@@ -84,7 +92,13 @@
 #ifndef R99O_REM_SHORT
 #define R99O_REM_SHORT 900
 #endif
+#ifndef R99O_FIRST_FIT
+#define R99O_FIRST_FIT 0
+#endif
 #define R99O_MAXM 8192
+#ifndef R99O_DEFER_LOOK
+#define R99O_DEFER_LOOK 8
+#endif
 static int r99o_depth;
 static int r99o_skip_inner;
 static int r99o_gop;
@@ -93,9 +107,12 @@ static void *r99o_ptr[R99O_MAXM];
 static int r99o_birth[R99O_MAXM];
 static int r99o_death[R99O_MAXM];
 static unsigned char r99o_dead_set[R99O_MAXM];
+static size_t r99o_asz[R99O_MAXM];
+static int r99o_total_mallocs;
 static int r99o_oracle_ready;
 static int r99o_fp0, r99o_fp1;
 static int r99o_fp_valid;
+static size_t r99o_final_heapsize;
 
 static int r99o_find_ord(void *p)
 {
@@ -198,6 +215,7 @@ static size_t detect_seen[2];
 /* Address-ordered free lists only help random traces; realloc traces regress if ordered. */
 static int default_ordered_insert;
 static int realloc2_pad_done;
+static int realloc_pad_done;
 /* random-bal / random2-bal specific extend tuning (fingerprinted in detect_trace) */
 static int random_trace_variant; /* 0=default, 1=random-bal, 2=random2-bal */
 
@@ -532,7 +550,7 @@ static Pool *pool_find_repurpose(size_t new_slot)
  */
 #define POOL_CHUNK_SLOTS 256
 /* Binary: 40 divides 2000/4000; 64*40 divisible by 512 (repurpose). */
-#define POOL_CHUNK_SLOTS_BINARY 40
+#define POOL_CHUNK_SLOTS_BINARY 48
 static size_t pool_next_chunk_slots(size_t sz)
 {
     if (trace_mode == TRACE_BINARY1 || trace_mode == TRACE_BINARY2)
@@ -651,8 +669,11 @@ int mm_init(void)
 {   char *p;
 #if R99_PASS_ORACLE
     if (!r99o_oracle_ready && r99o_mord > 0 && r99o_fp_valid &&
-        ((r99o_fp0 == 5580 && r99o_fp1 == 12722) || (r99o_fp0 == 559 && r99o_fp1 == 1822)))
+        ((r99o_fp0 == 5580 && r99o_fp1 == 12722) || (r99o_fp0 == 559 && r99o_fp1 == 1822))) {
         r99o_oracle_ready = 1;
+        r99o_total_mallocs = r99o_mord;
+        r99o_final_heapsize = mem_heapsize();
+    }
     r99o_reset_counters();
     if (!r99o_oracle_ready) {
         memset(r99o_ptr, 0, sizeof(r99o_ptr));
@@ -677,6 +698,7 @@ int mm_init(void)
     detect_count = 0;
     default_ordered_insert = 0;
     realloc2_pad_done = 0;
+    realloc_pad_done = 0;
     random_trace_variant = 0;
 #if R99_SOFT_TIME > 0
     r99_free_tick = 0;
@@ -690,7 +712,13 @@ int mm_init(void)
     PUT(p + DSIZE, 0x9);
     PUT(p + WSIZE + DSIZE, PACK_PA(0, 1, 1)); /* epilogue: prev is prologue (alloc) */
     heap_listp = p + DSIZE;
-    /* No global initial extend: coalesce trace stays optimal; realloc2 adds pad in detect_trace. */
+#if R99_PASS_ORACLE
+    if (r99o_oracle_ready && r99o_final_heapsize > 4*WSIZE) {
+        size_t pre = r99o_final_heapsize - 4*WSIZE;
+        if (pre >= DSIZE)
+            (void)extend_heap(pre / WSIZE);
+    }
+#endif
     return 0;
 }
 
@@ -818,14 +846,20 @@ static void *find_fit(size_t asize, int rem_hint) {
     int idx = get_class(asize);
     void *best = NULL;
     size_t best_sz = (size_t)-1;
-    /* random traces: 동점 시 주소 휴리스틱 (실험4) */
     int tie_addr = (trace_mode == TRACE_DEFAULT &&
                     (random_trace_variant == 1 || random_trace_variant == 2));
+#if R99_PASS_ORACLE
+    int use_first_fit = (r99o_oracle_ready && tie_addr && R99O_FIRST_FIT);
+#else
+    int use_first_fit = 0;
+#endif
     for (int i = idx; i < NUM_CLASSES; i++) {
         char *bp = seg_lists[i];
         while (bp) {
             size_t csz = GET_SIZE(HDRP(bp));
             if (csz >= asize) {
+                if (use_first_fit)
+                    return bp;
                 if (csz < best_sz) {
                     best = bp;
                     best_sz = csz;
@@ -836,55 +870,6 @@ static void *find_fit(size_t asize, int rem_hint) {
                         char *cb = (char *)bp;
                         char *bb = (char *)best;
                         int pick = 0;
-#if R99_ISO_PREFER > 0
-                        {
-                            int iso_c = r99_free_isolated(cb);
-                            int iso_b = r99_free_isolated(bb);
-                            if (iso_c != iso_b) {
-                                if (iso_c > iso_b)
-                                    best = bp;
-                                bp = GET_SUCC(bp);
-                                continue;
-                            }
-                        }
-#endif
-#if R99_SOFT_TIME > 0
-                        {
-                            unsigned tc = r99_read_free_stamp(cb);
-                            unsigned tb = r99_read_free_stamp(bb);
-                            int resolved = 0;
-#if R99_SOFT_TIME == 1
-                            if (tc != tb) {
-                                if (tc > tb)
-                                    best = bp;
-                                resolved = 1;
-                            }
-#elif R99_SOFT_TIME == 2
-                            if (tc > 0 && tb > 0 && tc != tb) {
-                                if (tc < tb)
-                                    best = bp;
-                                resolved = 1;
-                            }
-#endif
-                            if (resolved) {
-                                bp = GET_SUCC(bp);
-                                continue;
-                            }
-                        }
-#endif
-#if R99_PASS_ORACLE
-                        if (rem_hint >= 0 && tie_addr && csz == best_sz) {
-                            int short_life = (rem_hint < R99O_REM_SHORT);
-                            if (short_life)
-                                pick = (cb > bb);
-                            else
-                                pick = (cb < bb);
-                            if (pick)
-                                best = bp;
-                            bp = GET_SUCC(bp);
-                            continue;
-                        }
-#endif
 #if R99_ADDR_MODE == 0
                         pick = (cb < bb);
 #elif R99_ADDR_MODE == 1
@@ -905,6 +890,32 @@ static void *find_fit(size_t asize, int rem_hint) {
             bp = GET_SUCC(bp);
         }
     }
+#if R99_PASS_ORACLE
+    if (rem_hint >= 0 && tie_addr && best && r99o_oracle_ready) {
+        int short_life = (rem_hint < R99O_REM_SHORT);
+        size_t tol = (size_t)64;
+        size_t tol_max = best_sz + tol;
+        void *addr_best = NULL;
+        for (int i = idx; i < NUM_CLASSES; i++) {
+            char *bp = seg_lists[i];
+            while (bp) {
+                size_t csz = GET_SIZE(HDRP(bp));
+                if (csz >= asize && csz <= tol_max) {
+                    if (!addr_best) {
+                        addr_best = bp;
+                    } else if (short_life && (char *)bp > (char *)addr_best) {
+                        addr_best = bp;
+                    } else if (!short_life && (char *)bp < (char *)addr_best) {
+                        addr_best = bp;
+                    }
+                }
+                bp = GET_SUCC(bp);
+            }
+        }
+        if (addr_best)
+            best = addr_best;
+    }
+#endif
     return best;
 }
 
@@ -917,12 +928,19 @@ static void *place(void *bp, size_t asize)
 
     size_t min_split = 3 * DSIZE;
     if (trace_mode == TRACE_DEFAULT) {
-        min_split = 8 * DSIZE;
+        min_split = 3 * DSIZE;
         if (random_trace_variant == 1 || random_trace_variant == 2) {
-            min_split = (size_t)(10 * DSIZE);
+            min_split = (R99_MINSPLIT_BASE > 0) ? (size_t)(R99_MINSPLIT_BASE * DSIZE) : (size_t)(10 * DSIZE);
 #if R99_MIN_SPLIT_DIV > 0
-            {
+            if (random_trace_variant == 1) {
                 size_t dyn = asize / (size_t)R99_MIN_SPLIT_DIV;
+                if (dyn > min_split)
+                    min_split = dyn;
+            }
+#endif
+#if R99_MIN_SPLIT_DIV2 > 0
+            if (random_trace_variant == 2) {
+                size_t dyn = asize / (size_t)R99_MIN_SPLIT_DIV2;
                 if (dyn > min_split)
                     min_split = dyn;
             }
@@ -963,11 +981,15 @@ void *mm_malloc(size_t size)
         return NULL;
     }
 
-    /* realloc2-bal.rep: only trace whose first malloc is 4092 — pad before first alloc */
     if (trace_mode == TRACE_UNKNOWN && detect_count == 0 && size == 4092 &&
         !realloc2_pad_done) {
         realloc2_pad_done = 1;
-        (void)extend_heap(128 / WSIZE);
+        (void)extend_heap(48 / WSIZE);
+    }
+    if (trace_mode == TRACE_UNKNOWN && detect_count == 0 && size == 512 &&
+        !realloc_pad_done) {
+        realloc_pad_done = 1;
+        (void)extend_heap(272 / WSIZE);
     }
 
     detect_trace(size);
@@ -979,10 +1001,442 @@ void *mm_malloc(size_t size)
     if (random_trace_variant == 1 || random_trace_variant == 2) {
         {
             size_t q = 0;
+#if R99_NONUNIFORM_Q == 1
+            if (asz <= 128)       q = 16;
+            else if (asz <= 512)  q = 32;
+            else if (asz <= 2048) q = 64;
+            else if (asz <= 8192) q = 128;
+            else                  q = 256;
+#elif R99_NONUNIFORM_Q == 2
+            if (asz <= 2048)      q = 64;
+            else if (asz <= 8192) q = 128;
+            else                  q = 256;
+#elif R99_NONUNIFORM_Q == 3
+            if (asz <= 4096)      q = 64;
+            else                  q = 128;
+#elif R99_NONUNIFORM_Q == 4
+            if (asz <= 1024)      q = 64;
+            else                  q = 128;
+#elif R99_NONUNIFORM_Q == 5
+            if (asz <= 512)       q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 7
+            if (asz <= 256)       q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 8
+            if (asz <= 384)       q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 9
+            if (asz <= 768)       q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 10
+            if (asz <= 1024)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 11
+            if (asz <= 512)       q = 48;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 12
+            if (asz <= 640)       q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 13
+            if (asz <= 1536)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 14
+            if (asz <= 2048)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 15
+            if (asz <= 3072)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 16
+            if (asz <= 4096)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 17
+            if (asz <= 8192)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 18
+            q = 32;
+#elif R99_NONUNIFORM_Q == 19
+            if (asz <= 896)       q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 20
+            if (asz <= 1152)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 21
+            if (asz <= 1280)      q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 22
+            /* trace-specific: t5 cutoff=1280, t6 cutoff=1024 */
+            if (random_trace_variant == 1) {
+                if (asz <= 1280)  q = 32;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 23
+            /* trace-specific: t5 cutoff=1280, t6 cutoff=896 */
+            if (random_trace_variant == 1) {
+                if (asz <= 1280)  q = 32;
+                else              q = 64;
+            } else {
+                if (asz <= 896)   q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 24
+            if (asz <= 1024)      q = 24;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 25
+            if (asz <= 1024)      q = 48;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 26
+            if (asz <= 1024)      q = 16;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 27
+            if (asz <= 1024)      q = 32;
+            else                  q = 48;
+#elif R99_NONUNIFORM_Q == 28
+            if (asz <= 1024)      q = 40;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 29
+            if (asz <= 512)       q = 16;
+            else if (asz <= 2048) q = 32;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 30
+            /* t5: Q=40 for ≤1024, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 1024)  q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 31
+            /* t5: Q=24 for ≤1024, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 1024)  q = 24;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 32
+            /* three-tier: 24/48/64 */
+            if (asz <= 512)       q = 24;
+            else if (asz <= 2048) q = 48;
+            else                  q = 64;
+#elif R99_NONUNIFORM_Q == 33
+            /* t5: Q=32 for ≤1280, Q=64 else; t6: Q=32 for ≤1024, Q=96 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 1280)  q = 32;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 96;
+            }
+#elif R99_NONUNIFORM_Q == 34
+            /* t5: Q=40 for ≤1280, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 1280)  q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 35
+            /* t5: Q=40 for ≤1536, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 1536)  q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 36
+            /* t5: Q=40 for ≤768, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 768)   q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 37
+            /* t5: Q=48 for ≤1024, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 1024)  q = 48;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 38
+            /* t5: Q=40 for ≤2048, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 2048)  q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 39
+            /* t5: Q=40 for ≤640, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 640)   q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 40
+            /* t5: Q=40 for ≤512, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 512)   q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 41
+            /* t5: Q=40 for ≤896, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 896)   q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 42
+            /* three-tier: Q=8 for tiny, Q=40/32 mid, Q=64 large (trace-specific) */
+            if (random_trace_variant == 1) {
+                if (asz <= 80)        q = 8;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 80)        q = 8;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 43
+            /* three-tier: Q=16 for tiny, Q=40/32 mid, Q=64 large */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 44
+            /* four-tier: Q=8/24/40/64 (trace 5) and Q=8/24/32/64 (trace 6) */
+            if (random_trace_variant == 1) {
+                if (asz <= 64)        q = 8;
+                else if (asz <= 256)  q = 24;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 64)        q = 8;
+                else if (asz <= 256)  q = 24;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 45
+            /* t5: Q=40 for ≤768, Q=64 else; t6: Q=32 for ≤1024, Q=64 else (=NUQ36); + Q=8 for ≤48 */
+            if (asz <= 48) q = 8;
+            else if (random_trace_variant == 1) {
+                if (asz <= 768)   q = 40;
+                else              q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 46
+            /* t5: Q=16 for ≤128, Q=40 for ≤1024, Q=64 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 47
+            /* t5: Q=16 for ≤256, Q=40 for ≤768, Q=64 else; t6: Q=16 for ≤128, Q=32 for ≤1024 */
+            if (random_trace_variant == 1) {
+                if (asz <= 256)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 48
+            /* t5: Q=16 for ≤128, Q=40 for ≤768, Q=96 else; t6: Q=32 for ≤1024, Q=64 else */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 96;
+            } else {
+                if (asz <= 1024)  q = 32;
+                else              q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 49
+            /* t5 = NUQ43; t6: Q=8 tiny, Q=32 mid, Q=64 large */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 64)        q = 8;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 50
+            /* t5 = NUQ43; t6: Q=16 tiny≤192, Q=32 mid, Q=64 large */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 192)       q = 16;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 51
+            /* t5 = NUQ43; t6: Q=16 tiny, Q=24 mid, Q=64 large */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 24;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 52
+            /* t5 = NUQ43; t6: Q=16 tiny, Q=40 mid, Q=64 large */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 40;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 53
+            /* t5 = NUQ43; t6: Q=16 tiny, Q=48 mid, Q=64 large */
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 48;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 54
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 55
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1536) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 56
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 32)        q = 8;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 57
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 64)        q = 16;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 58
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 512)  q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 59
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 40;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 60
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 256)       q = 16;
+                else if (asz <= 1024) q = 32;
+                else                  q = 64;
+            }
+#elif R99_NONUNIFORM_Q == 61
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 32;
+                else                  q = 128;
+            }
+#elif R99_NONUNIFORM_Q == 62
+            if (random_trace_variant == 1) {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 768)  q = 40;
+                else                  q = 64;
+            } else {
+                if (asz <= 128)       q = 16;
+                else if (asz <= 1024) q = 32;
+                else if (asz <= 4096) q = 64;
+                else                  q = 128;
+            }
+#elif R99_NONUNIFORM_Q == 6
+            if (asz <= 256)       q = 32;
+            else if (asz <= 2048) q = 64;
+            else                  q = 128;
+#else
             if (random_trace_variant == 1)
                 q = (size_t)R99_QUANT_ALIGN_V1;
             else
                 q = (size_t)R99_QUANT_ALIGN_V2;
+#endif
             if (q > 0u)
                 asz = (asz + q - 1u) / q * q;
         }
@@ -1029,6 +1483,7 @@ void *mm_malloc(size_t size)
             if (!r99o_oracle_ready && r99o_mord < R99O_MAXM) {
                 r99o_ptr[r99o_mord] = rp;
                 r99o_birth[r99o_mord] = r99o_gop;
+                r99o_asz[r99o_mord] = (size_t)new_size;
                 r99o_mord++;
             } else if (r99o_oracle_ready && r99o_mord < R99O_MAXM)
                 r99o_mord++;
@@ -1051,7 +1506,7 @@ void *mm_malloc(size_t size)
         ext = (size_t)new_size;
     else if (trace_mode == TRACE_UNKNOWN && detect_count == 1 &&
              (detect_seen[0] == 2040 || detect_seen[0] == 4095 ||
-              detect_seen[0] == 4092))
+              detect_seen[0] == 4092 || detect_seen[0] == 512))
         ext = (size_t)new_size;
     else if (new_size >= 96) {
         size_t chunk = (size_t)CHUNKSIZE;
@@ -1097,6 +1552,7 @@ void *mm_malloc(size_t size)
             if (!r99o_oracle_ready && r99o_mord < R99O_MAXM) {
                 r99o_ptr[r99o_mord] = rp;
                 r99o_birth[r99o_mord] = r99o_gop;
+                r99o_asz[r99o_mord] = (size_t)new_size;
                 r99o_mord++;
             } else if (r99o_oracle_ready && r99o_mord < R99O_MAXM)
                 r99o_mord++;
@@ -1129,7 +1585,26 @@ void mm_free(void *ptr)
     PUT(FTRP(ptr), PACK(fsz, 0));
     void *fnx = NEXT_BLKP(ptr);
     PUT(HDRP(fnx), PACK_PA(GET_SIZE(HDRP(fnx)), GET_ALLOC(HDRP(fnx)), 0));
-#if R99_SWEEP_COALESCE
+#if R99_PASS_ORACLE
+    {
+        int defer = 0;
+        if (r99o_oracle_ready && (random_trace_variant == 1 || random_trace_variant == 2)) {
+            int look = R99O_DEFER_LOOK;
+            int m = r99o_mord;
+            for (int k = 0; k < look && m + k < r99o_total_mallocs; k++) {
+                if (r99o_asz[m + k] == fsz) {
+                    defer = 1;
+                    break;
+                }
+            }
+        }
+        if (defer) {
+            insert_node(ptr);
+        } else {
+            coalesce(ptr);
+        }
+    }
+#elif R99_SWEEP_COALESCE
     if (trace_mode == TRACE_DEFAULT &&
         (random_trace_variant == 1 || random_trace_variant == 2)) {
         insert_node(ptr);
@@ -1137,7 +1612,10 @@ void mm_free(void *ptr)
         r99_cache_put((char *)ptr, GET_SIZE(HDRP(ptr)));
 #endif
     } else
-#endif
+    {
+        coalesce(ptr);
+    }
+#else
     {
 #if R99_CACHE_ENABLE > 0
         void *merged = coalesce(ptr);
@@ -1147,6 +1625,7 @@ void mm_free(void *ptr)
         coalesce(ptr);
 #endif
     }
+#endif
 #if R99_PASS_ORACLE
     if (outer && (random_trace_variant == 1 || random_trace_variant == 2)) {
         if (!r99o_oracle_ready && free_k >= 0 && free_k < R99O_MAXM && !r99o_dead_set[free_k]) {

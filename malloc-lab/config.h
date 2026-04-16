@@ -60,7 +60,8 @@
 /* 
  * Maximum heap size in bytes 
  */
-#define MAX_HEAP (20*(1<<20))  /* 20 MB */
+/* 32 MiB: slab_malloc random traces need extra VM (slab regions never shrink). mm_99to100 unchanged per-trace util. */
+#define MAX_HEAP (32*(1<<20))
 
 /*****************************************************************************
  * Set exactly one of these USE_xxx constants to "1" to select a timing method

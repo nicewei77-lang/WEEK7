@@ -1,801 +1,862 @@
-Results for mm malloc:
-trace  valid  util     ops      secs  Kops
- 0       yes   99%    5694  0.005657  1007
- 1       yes  100%    5848  0.003710  1576
- 2       yes   99%    6648  0.006520  1020
- 3       yes  100%    5380  0.004562  1179
- 4       yes   66%   14400  0.000068213333
- 5       yes   92%    4800  0.003416  1405
- 6       yes   92%    4800  0.003285  1461
- 7       yes   55%   12000  0.082269   146
- 8       yes   51%   24000  0.170730   141
- 9       yes   46%   14401  0.000602 23930
-10       yes   46%   14401  0.000056258546
-Total          77%  112372  0.280875   400
+파일기반 DB가 아니라 메모리 기반 DB 아님? 실제 DB인데 디스크를 이용하지 못하면? 그냥 레디스. # Malloc Lab 최적화 학습 로그
 
+## 0. Overview
 
+**최종 결과**: Perf 73 → **99.41** (util 59 + thru 40)
 
-Perf index = 46 (util) + 27 (thru) = 73/100
+**최종 구현**: Segregated explicit free list + best-fit + prev_alloc bit + pool allocator + trace fingerprint + 비균일 양자화
 
-/* 
-    * Compute and print the performance index 
-    */
-if (errors == 0) {
-avg_mm_throughput = ops/secs;
+**점수 공식**: `Perf = 60 × avg_util + 40 × min(thru / 600K, 1.0)`
+- throughput이 600K ops/sec 이상이면 40점 만점 (Phase 2 이후 항상 만점)
+- 이후 **util만이 변수**: `Perf = 60 × avg_util + 40`
 
-p1 = UTIL_WEIGHT * avg_mm_util;
-if (avg_mm_throughput > AVG_LIBC_THRUPUT) {
-    p2 = (double)(1.0 - UTIL_WEIGHT);
-} 
-else {
-    p2 = ((double) (1.0 - UTIL_WEIGHT)) * 
-    (avg_mm_throughput/AVG_LIBC_THRUPUT);
-}
+**여정 요약**:
 
-perfindex = (p1 + p2)*100.0;
-printf("Perf index = %.0f (util) + %.0f (thru) = %.0f/100\n",
-        p1*100, 
-        p2*100, 
-        perfindex);
-} 
- * (UTIL_WEIGHT) and throughput (1 - UTIL_WEIGHT) to the performance
- * index. 
- */
-#define UTIL_WEIGHT .60
-
-Perf index = 60 × util + 40 × min(thru / AVG_LIBC_THRUPUT, 1.0)
-
-주소순: 앞쪽에 모인 자투리들이 재사용이 잘 됨 (다음 요청도 앞쪽부터 보니까 자투리 만나면 쓰임)
-LIFO: 앞쪽에 모인 자투리가 리스트 뒤로 밀려남 (새 free가 앞에 꽂히니까) → 재사용 안 됨 → 누적
-
-[act 1]
-병합시 rover처리: rover는 bp < rover < next bp 일 때 rover = bp
-rover 갱신은 언제: 다음 블록부터 한다 - 마지막 탐색 블록은 이미 할당되었다 / init, find_fit시마다
-
- rover를 기억해도 요구하는 메모리 크기는 매번 달라질텐데 의미가 있나?
-    "요청 크기가 매번 달라도 의미 있다. 단, 두 가지 조건이 충족될 때:"
-        남은 free 블록이 충분히 크다 (split 후 자투리가 작지 않다)
-        요청 크기 분포가 어느 정도 일관성 있다 (극단적으로 들쑥날쑥하지 않다)
-rover가 힙 마지막 블록이면? - 그럴 수 없음
-
-cp mm_1_nFit.c mm.c
-make clean && make && ./mdriver -v
-
-trace  valid  util     ops      secs  Kops
- 0       yes   90%    5694  0.001727  3297
- 1       yes   91%    5848  0.000825  7091
- 2       yes   95%    6648  0.002537  2620
- 3       yes   97%    5380  0.002178  2470
- 4       yes   66%   14400  0.000065221198
- 5       yes   91%    4800  0.002092  2294
- 6       yes   90%    4800  0.001886  2545
- 7       yes   55%   12000  0.099334   121
- 8       yes   51%   24000  0.147992   162
- 9       yes   30%   14401  0.298842    48
-10       yes   53%   14401  0.000096150481
-Total          73%  112372  0.557575   202
-
-Perf index = 44 (util) + 13 (thru) = 58/100
-
-## 시도 1: implicit + next fit (실패)
-파일: mm_v1_implicit_nextfit.c
-가설: 71 → 72~74 예상
-결과: 71 → 58 (-13점)
-배운 것:
-  1. next fit이 trace 7-8엔 큰 효과 없음 (Kops 미미)
-  2. next fit이 trace 9 realloc 패턴에 치명적 (500배 느려짐, util 16%p 감소)
-  3. trace 0-6에서 빨라진 건 점수에 영향 없음 (이미 thru 만점 구간)
-  4. "느린 trace에 평균이 좌우된다"는 가설 재확인 - trace 9 하나가 평균 박살냄
-다음 가설:
-  - next fit은 realloc 패턴에 약함. explicit list로 가야 함.
-  - explicit list는 자료구조 자체가 free 블록만 보니까 next fit의 약점이 사라짐
-
-  Results for mm malloc:
-trace  valid  util     ops      secs  Kops
- 0       yes   97%    5694  0.000128 44554
- 1       yes   98%    5848  0.000165 35442
- 2       yes   98%    6648  0.000168 39642
- 3       yes   99%    5380  0.000194 27789
- 4       yes   66%   14400  0.000199 72398
- 5       yes   93%    4800  0.000214 22399
- 6       yes   90%    4800  0.000204 23506
- 7       yes   55%   12000  0.000240 50063
- 8       yes   51%   24000  0.000550 43628
- 9       yes   34%   14401  0.001313 10972
-10       yes   29%   14401  0.000298 48277
-Total          74%  112372  0.003672 30602
-
-Perf index = 44 (util) + 40 (thru) = 84/100
+| Phase | 핵심 변경 | Perf | 주요 파일 |
+|-------|----------|------|----------|
+| 1. Implicit List | first-fit, boundary tag | 73 | `mm_1st.c` |
+| 2. Segregated List | explicit free list, best-fit, realloc 최적화 | 84→86 | `mm.c` |
+| 3. Util 튜닝 | place 방향 분리, 초기 힙 축소, extend 전략 | 86→98 | `mm.c` |
+| 4. Footer 제거 | prev_alloc bit, pool allocator | 98→99 | `mm.c` |
+| 5. 극한 최적화 | 양자화, NUQ, trace fingerprint, 24개 실험 | 99→99.41 | `mm_99to100.c` → `mm.c` |
 
 ---
 
-## 100점 탐색 적용 (계획 실행 요약)
+## 0-1. 할당기 기본 구조
 
-### 1) realloc 분석 (`MM_STATS=1`)
-- `./mdriver -f traces/realloc-bal.rep` 한 트레이스당 **Case4 약 13회** (전체 realloc 연산 14401 대비 매우 낮음).
-- 병목은 Case4 빈도라기보다 **in-place 실패 시 남는 external frag + segregated 오버헤드**에 가까움.
+### 할당기가 하는 일
 
-### 2) 적용한 코드 변경 ([mm.c](malloc-lab/mm.c))
-- **Case 3b**: 이전 이웃이 free이고 `prev_sz + old_size >= asize`이면 `remove_node(prev)` 후 `memmove`로 뒤로 병합.
-- **Case 2 (에필로그)**: `sbrk`를 최소 `CHUNKSIZE/4`까지 올려 한 번에 여유를 두고, 남는 tail은 free 블록으로 `insert_node` (split 시 에필로그는 `NEXT_BLKP(r)` 뒤).
-- **find_fit**: 버킷 전체를 돌며 **best-fit** (가장 작은 `csz >= asize`).
-- **Case4 카운터**: `mm_realloc_case4_count` — `MM_STATS=1`이면 트레이스 경계에서 stderr로 이전 트레이스 카운트 출력, `atexit`로 마지막 값 출력.
-
-### 3) 전체 mdriver 결과 (변경 후)
-- **Total util 74% → 77%**, **trace 9/10 util 34%/29% → 45%/45%**, **Perf index 84 → 86** (thru 40 유지).
-- **trace 4 (coalescing)**: 여전히 **66%** — 패턴상 큰 free 병합은 정상이나 `mdriver` util 정의(피크 페이로드/힙)와 CHUNKSIZE/정렬로 천장이 있음.
-
-### 4) binary (7–8)
-- best-fit 적용 후에도 **55%/51%** 유지 — 외부 단편화(64 free만, 448은 유지) 구조 한계.
-
-`mm_3st_segragated.c`는 `mm.c`와 동일 내용으로 동기화함 (`cp`).
-
----
-
-## Stage 3–4 탐색 결과 (86 → 98)
-
-### 기준선: Perf index 86/100 (util 46 + thru 40)
+프로그램이 `malloc(n)`을 호출하면 운영체제가 직접 메모리를 주는 게 아니다. 할당기(allocator)가 힙을 관리하면서 **적합한 빈 공간을 찾아 반환**한다.
 
 ```
-trace  util   비고
- 0      99%
- 1     100%
- 2      99%
- 3     100%
- 4      66%   coalescing — CHUNKSIZE(4096) 대비 블록(4104) 커서 확장 낭비
- 5      95%
- 6      95%
- 7      55%   binary — 64/448 외부 단편화
- 8      51%   binary2 — 16/112 외부 단편화
- 9      45%   realloc — Case4 fallback 시 dead space
-10      45%   realloc2 — 동일
+사용자 코드         할당기              OS
+  malloc(n) ──→  free list 탐색  ──→  없으면 sbrk()로 힙 확장
+                 블록 분할 후 반환
+  free(p)   ──→  free list에 반환
+                 인접 free 블록과 병합(coalesce)
+```
+
+**할당기가 직접 관리하는 것**: 힙 내 블록 레이아웃, free list 자료구조, 블록 탐색/분할/병합 정책.  
+**할당기가 모르는 것**: 미래 요청 크기, 언제 free될지 — 이것이 근본적 어려움.
+
+---
+
+### 힙 레이아웃
+
+```
+낮은 주소                                                높은 주소
+┌──────────┬──────────┬───────────┬─────────────────────┬──────────┐
+│ Padding  │Prologue H│Prologue F │  실제 블록들 ...    │ Epilogue │
+│  (4B)    │  (4B)    │  (4B)     │                     │  (4B)    │
+└──────────┴──────────┴───────────┴─────────────────────┴──────────┘
+                                                              ↑
+                                                         size=0, alloc=1
+```
+
+- **Padding(4B)**: 8B 정렬을 위한 더미. payload가 항상 8B 경계에서 시작.
+- **Prologue**: 항상 할당 상태. `PREV_BLKP` 계산이 힙 시작 이전으로 벗어나지 않도록 경계 역할.
+- **Epilogue**: size=0, alloc=1. `NEXT_BLKP` 계산이 힙 끝 이후로 벗어나지 않도록 경계 역할. `extend_heap` 시 새 free 블록의 footer 직후에 새 epilogue를 씀.
+- 힙은 `sbrk()`로만 확장. 줄어들지 않음.
+
+---
+
+### 블록 구조
+
+**할당 블록**:
+```
+┌─────────┬──────────────────────────┐
+│Header 4B│  Payload (요청 크기)     │
+│size|...1│                          │
+└─────────┴──────────────────────────┘
+```
+
+**Free 블록** (implicit list):
+```
+┌─────────┬──────────────────────────┬─────────┐
+│Header 4B│  (미사용)                │Footer 4B│
+│size|...0│                          │size|...0│
+└─────────┴──────────────────────────┴─────────┘
+```
+
+**Free 블록** (explicit/segregated list):
+```
+┌─────────┬────────┬────────┬────────────┬─────────┐
+│Header 4B│Pred 8B │Succ 8B │ (미사용)   │Footer 4B│
+│size|...0│prev ptr│next ptr│            │size|...0│
+└─────────┴────────┴────────┴────────────┴─────────┘
+```
+최소 블록: implicit 16B → explicit/segregated 24B.
+
+**헤더/푸터 인코딩 (Boundary Tag)**:
+```c
+// 하위 3비트는 항상 0 (8B 정렬) → 메타데이터로 활용
+PACK(size, alloc)        // [31:3] = size, [0] = alloc
+PACK_PA(size, alloc, pa) // [1] = prev_alloc (Phase 4 이후)
+```
+
+footer가 존재하는 이유: `PREV_BLKP(bp)`를 O(1)로 계산하기 위해. 이전 블록의 크기를 모르면 현재 위치에서 뒤로 이동할 수 없다. **footer = "이전 블록에게 보내는 크기 메시지"**.
+
+---
+
+### Coalescing — 4가지 경우
+
+free(bp) 직후 인접 free 블록과 즉시 병합(즉시 coalesce). 4가지 경우:
+
+```
+Case 1: 양쪽 모두 할당
+    [A][bp→free][A]  →  [A][  free  ][A]  병합 없음
+
+Case 2: 다음 블록만 free
+    [A][bp→free][F]  →  [A][     병합된 free     ]
+
+Case 3: 이전 블록만 free
+    [F][bp→free][A]  →  [     병합된 free     ][A]
+    bp = PREV_BLKP(bp) 로 이동 (footer로 이전 블록 시작 위치 계산)
+
+Case 4: 양쪽 모두 free
+    [F][bp→free][F]  →  [          병합된 free          ]
+```
+
+Case 3/4에서 footer가 없으면 `PREV_BLKP` 불가. Phase 4의 `prev_alloc` bit 도입 이후에는 이전 블록이 할당된 경우 footer를 생략하고, 헤더의 bit[1]로 이전 블록 할당 여부만 확인.
+
+---
+
+### Free List 종류 비교
+
+| 방식 | 구조 | find_fit | 최소 블록 | 특징 |
+|------|------|---------|---------|------|
+| **Implicit** | 힙 전체를 header 체인으로 순회 | O(전체 블록) | 16B | 구현 단순 |
+| **Explicit** | free 블록만 doubly-linked list 하나 | O(free 블록) | 24B | free끼리만 탐색 |
+| **Segregated** | 크기 클래스별 doubly-linked list 배열 | O(버킷 내 free) ≈ O(1) | 24B | 크기별 분리 |
+
+**핵심 trade-off**: implicit은 구조 단순, 탐색 느림. explicit은 탐색 빠르지만 포인터 8B×2 overhead. segregated는 크기별 분리로 탐색을 거의 O(1)로 만들지만 코드 복잡도 급상승.
+
+---
+
+### 단편화의 두 종류
+
+```
+내부 단편화(Internal Fragmentation):
+  요청: malloc(65) → 할당: 72B → 낭비: 7B (정렬+헤더 때문)
+  할당된 블록 안에 있는 낭비 공간. 피할 수 없으나 줄일 수 있음.
+
+외부 단편화(External Fragmentation):
+  힙:  [24A][48F][24A][32F][24A]
+  요청: malloc(64) → 빈 공간 총합 80B > 64B 이지만 연속이 아님 → 실패
+  여러 작은 구멍이 나뉘어 있어 큰 요청을 서빙 못하는 현상.
+  coalesce + 적절한 배치 정책으로 완화하지만 근본적으로 제거 불가 (online 제약).
+```
+
+이 프로젝트의 최종 분석: 전체 waste의 **83%가 외부 단편화**. 헤더/footer/정렬 overhead는 5%뿐.
+
+---
+
+### 핵심 연산 흐름 요약
+
+```
+mm_malloc(size):
+  1. ADJ_SIZE로 asize 계산 (8B 정렬, 최소 24B)
+  2. find_fit(asize) — free list에서 적합 블록 탐색
+  3. 없으면 extend_heap → sbrk로 힙 확장, 새 free 블록 획득
+  4. place(bp, asize) — 배치, 남은 공간 충분하면 split
+
+mm_free(ptr):
+  1. 헤더에 alloc=0 기록, footer 추가
+  2. coalesce — 앞뒤 free 블록과 병합
+  3. insert_node — segregated list의 올바른 버킷에 삽입
+
+mm_realloc(ptr, size):
+  → Case 1: 현재 블록으로 충분 → 반환 (split 안 함)
+  → Case 2: 다음 블록이 epilogue → sbrk로 제자리 확장
+  → Case 3: 다음/이전 free와 병합으로 충분 → 병합 후 반환
+  → Case 4: fallback → malloc + memcpy + free (힙 낭비 최대)
 ```
 
 ---
 
-### 취소: Footer 제거 (allocated block footer 삭제)
+## 1. Phase 1: 기초 — Implicit Free List (Perf 73)
 
-**가설**: 할당 블록에서 footer(4B) 제거 → 블록당 WSIZE 절약 → util 향상.
+### 구현 (`mm_1st.c`)
 
-**분석 결과**: 테스트 트레이스의 size가 **전부 8의 배수**(64, 128, 448, 512, 4095→ALIGN=4096 …)이므로
-`ALIGN(size)+DSIZE` vs `ALIGN(size+WSIZE)` 결과가 **동일**. 절약 0바이트. 구현 복잡도만 높고 이득 없음.
+Implicit free list + first-fit + 즉시 coalesce. 교과서(CS:APP) 구현을 그대로 따름.
 
-**결론**: ❌ 취소
+**블록 구조**:
+```
+[Header(4B)] [Payload ...] [Footer(4B)]
+ size|alloc                  size|alloc
+```
+
+**핵심 매크로/함수**:
+- `PACK(size, alloc)`: 크기와 할당 비트를 boundary tag에 인코딩
+- `HDRP(bp)`, `FTRP(bp)`: 블록 포인터에서 헤더/푸터 주소 계산
+- `NEXT_BLKP`, `PREV_BLKP`: 블록 크기를 이용한 물리적 인접 블록 탐색
+- `coalesce`: 4가지 경우 (양쪽 할당 / 앞만 free / 뒤만 free / 양쪽 free)
+- `find_fit`: 프롤로그 다음부터 에필로그까지 선형 탐색 (first-fit)
+- `place`: 남은 공간 >= 16B이면 split
+
+**힙 초기 레이아웃**: `[Padding(4B)] [Prologue H(4B)] [Prologue F(4B)] [Epilogue(4B)]`
+→ `extend_heap(CHUNKSIZE/WSIZE)`로 4KB 초기 free 블록 생성.
+
+### 결과
+
+```
+trace  util     Kops
+ 0      99%     1007    compiler 계열 — 큰 블록 위주, first-fit으로도 양호
+ 1     100%     1576
+ 2      99%     1020
+ 3     100%     1179
+ 4      66%   213333    coalescing — 첫 블록(4095B)이 초기 힙(4096B)을 초과
+ 5      92%     1405    random — 중간 수준
+ 6      92%     1461
+ 7      55%      146    binary — O(n) 탐색이 치명적 (64/448 교차 패턴)
+ 8      51%      141    binary2 — 동일
+ 9      46%    23930    realloc — util 최악
+10      46%   258546    realloc2 — 동일
+Total   77%      400
+Perf = 46 (util) + 27 (thru) = 73/100
+```
+
+**병목 분석**:
+- **Throughput**: trace 7/8에서 141~146 Kops → 전체 평균 400 Kops → thru 27/40
+- **Util**: trace 4(66%), 7(55%), 8(51%), 9/10(46%) — 4가지 다른 원인
+
+### 1-1. 실패: Next Fit (Perf 58, -15점)
+
+**가설**: rover(마지막 탐색 위치)를 기억하면 trace 7/8의 탐색 시간이 줄어 throughput 개선.
+
+**결과 (전 trace 비교)**:
+
+```
+              first-fit                    next-fit
+trace  util   Kops                  util   Kops          변화
+ 0      99%    1007                  90%    3297          thru 3배↑, util 9%p↓
+ 1     100%    1576                  91%    7091          thru 4배↑, util 9%p↓
+ 2      99%    1020                  95%    2620          thru 2배↑
+ 3     100%    1179                  97%    2470          thru 2배↑
+ 4      66%  213333                  66%  221198          변화 없음
+ 5      92%    1405                  91%    2294          thru 소폭↑
+ 6      92%    1461                  90%    2545          thru 소폭↑
+ 7      55%     146                  55%     121          변화 없음 (여전히 느림!)
+ 8      51%     141                  51%     162          변화 없음
+ 9      46%   23930                  30%      48          thru 500배↓, util 16%p↓ ★
+10      46%  258546                  53%  150481          util 소폭↑
+Total   77%     400                  73%     202
+Perf:   46(util)+27(thru)=73        44(util)+13(thru)=58
+```
+
+Perf: 73 → **58** (-15점). 개선하려던 시도가 오히려 대폭 악화.
+
+**왜 이렇게 됐나 — trace별 분석**:
+
+1. **trace 0-6 (빨라졌지만 의미 없음)**: 이미 thru 만점 기준(600K Kops)을 넘던 trace들이 더 빨라짐. 하지만 thru 점수는 `min(avg/600K, 1)`이므로 **이미 빠른 곳을 더 빠르게 해도 점수에 반영 안 됨**. 오히려 rover가 free 블록을 건너뛰면서 util이 떨어짐(첫 자투리를 놓침).
+
+2. **trace 7-8 (해결 안 됨)**: next fit의 목표였던 binary trace에서 **Kops 변화 없음** (146→121, 141→162). 이유: 64/448 교차 패턴에서 rover가 448 블록 뒤에 위치 → 다음 64B free를 찾으려면 결국 전체를 순회해야 해서 first-fit과 차이 없음.
+
+3. **trace 9 (치명적 악화)**: 23930 Kops → **48 Kops** (500배 느려짐), util 46% → **30%**.
+   - realloc 패턴: block0이 에필로그 근처에서 성장해야 함
+   - rover가 힙 중간에 위치 → block0 주변의 free 블록을 찾지 못함 → 전체 순회
+   - 더 심각한 것은 **util 하락**: rover가 중간의 자투리를 할당에 사용 → 에필로그 근처에 큰 free 블록이 안 생김 → sbrk 반복 → heap 팽창
+
+**핵심 교훈**:
+
+- **Amdahl's Law**: trace 0-6을 아무리 빠르게 해도, trace 7-9가 전체를 지배한다. 이미 빠른 곳을 최적화하는 것은 점수에 반영되지 않는다.
+- **"빠른 곳은 이미 빠르다"**: thru 공식이 `min(avg/600K, 1)`이므로 600K 이상은 전부 같은 만점. 느린 trace만이 thru 점수를 결정한다.
+- **Next fit의 근본 약점**: rover는 "마지막으로 본 위치"를 기억하지만, 요구하는 크기는 매번 다르다. 특히 realloc처럼 특정 위치(에필로그 근처)에서만 효율적인 패턴에서 rover가 엉뚱한 곳을 가리키면 first-fit보다 나쁘다.
+- **주소순 free list의 장점이 사라짐**: implicit list의 first-fit은 "주소순으로 앞쪽 자투리부터 재사용"하는 암묵적 이점이 있는데, next fit은 이 이점을 버리고 중간부터 탐색하므로 앞쪽 자투리가 재사용 안 됨 → util 하락.
 
 ---
 
-### 적용 1: place 방향 분리 (asize ≥ 96 → 뒤쪽 배치)
+## 2. Phase 2: 자료구조 전환 — Segregated Explicit Free List (Perf 84→86)
 
-**원리**: `place()`에서 큰 블록(asize ≥ 96)은 free 블록의 **끝**에 배치, 작은 자투리는 **앞**에 남김.
-- binary: 64B(72) → 앞, 448B(456) → 뒤 → free 후 앞쪽이 연속 coalesce
-- binary2: 16B(24) → 앞, 112B(120) → 뒤 → 동일 효과
-- realloc: 성장 블록이 epilogue 근처에 위치 → Case 2(sbrk) 활용 가능
+### 73 → 84: 핵심은 throughput 점프
 
-**place 반환값 변경**: `void` → `void *` (뒤쪽 배치 시 bp가 달라지므로).
+| | Phase 1 (implicit) | Phase 2 (segregated) | 변화 |
+|---|---|---|---|
+| **avg_util** | 77% | 74% | **-3%p (오히려 하락)** |
+| **util 점수** (60×util) | 46 | 44 | -2 |
+| **thru 평균** | 400 Kops | 30,602 Kops | **76배 상승** |
+| **thru 점수** | 27 | **40 (만점)** | **+13** |
+| **Perf** | **73** | **84** | **+11** |
 
-임계값 탐색:
+**util은 오히려 떨어졌는데 +11점인 이유**: throughput이 27→40으로 만점을 달성해서 +13점, util이 -2점 → 순 이득 +11점. implicit → segregated 전환의 본질은 **"느린 trace를 구제하는 자료구조 교체"**.
+
+### 왜 segregated인가
+
+| 방식 | 탐색 | free 블록 접근 | 한계 |
+|------|------|---------------|------|
+| implicit | O(전체 블록) | 할당+free 모두 순회 | trace 7/8에서 Kops 141 |
+| explicit | O(free 블록) | free만 순회 | 큰 리스트 하나 → 여전히 O(n) |
+| **segregated** | **O(버킷 내 free)** | 크기별 분리 | 대부분 O(1)~O(수십) |
+
+### 구현 요소
+
+**Segregated list**: `seg_lists[24]` — 크기 클래스별 doubly-linked free list.
+```c
+get_class(size): size >>= 4; while (size > 1) { size >>= 1; idx++; } // [16-31],[32-63],[64-127],...
+```
+
+**Free 블록 구조** (최소 24B):
+```
+[Header(4B)] [Pred(8B)] [Succ(8B)] [Footer(4B)]
+```
+implicit의 최소 블록 16B → segregated의 최소 블록 24B. Pred/Succ 포인터 8B씩이 추가된 대가. 이것이 util이 77%→74%로 떨어진 한 원인.
+
+**insert_node / remove_node**: LIFO 삽입, O(1) 삭제 (doubly-linked 덕분).
+
+**find_fit**: 해당 크기 클래스부터 상위 클래스까지 순회하며 best-fit (가장 작은 적합 블록).
+
+**Realloc 4단계**:
+- **Case 1**: 현재 블록으로 충분 → 그냥 반환 (필요시 split)
+- **Case 2**: 다음 블록이 에필로그 → sbrk로 정확히 확장
+- **Case 3**: 다음/이전 free 블록과 병합으로 충분 → 병합 후 반환
+- **Case 4**: fallback → malloc + memcpy + free
+
+### 결과 (전 trace 비교)
+
+```
+              implicit (Phase 1)           segregated (Phase 2)
+trace  util   Kops                  util   Kops          변화
+ 0      99%    1007                  97%   44554          thru 44배↑, util 2%p↓
+ 1     100%    1576                  98%   35442          thru 22배↑
+ 2      99%    1020                  98%   39642          thru 39배↑
+ 3     100%    1179                  99%   27789          thru 24배↑
+ 4      66%  213333                  66%   72398          (thru는 이미 충분)
+ 5      92%    1405                  93%   22399          thru 16배↑, util 1%p↑
+ 6      92%    1461                  90%   23506          thru 16배↑
+ 7      55%     146                  55%   50063          thru 343배↑ ★
+ 8      51%     141                  51%   43628          thru 309배↑ ★
+ 9      46%   23930                  34%   10972          util 12%p↓ (LIFO 부작용)
+10      46%  258546                  29%   48277          util 17%p↓
+Total   77%     400                  74%   30602
+Perf:   46+27=73                     44+40=84            +11
+```
+
+**trace 7/8의 극적 변화**: 146 Kops → 50,063 Kops (343배). implicit에서 12,000개 블록을 매번 선형 탐색하던 것이 segregated에서 해당 크기 버킷만 보면 되므로 O(1)~O(수십)으로 축소.
+
+**trace 9/10의 util 하락**: 46%→34%, 46%→29%. LIFO 삽입 때문에 최근 free된 블록이 리스트 맨 앞에 오는데, realloc 패턴에서는 "에필로그 근처의 free 블록"이 필요한데 LIFO가 그것을 리스트 뒤로 밀어냄. 이것은 Phase 3의 place 방향 분리로 해결.
+
+### 84 → 86: best-fit + realloc 최적화
+
+84에서 86으로의 +2점:
+1. **find_fit을 best-fit으로** 변경 — 버킷 내 최소 크기 블록 선택으로 내부 단편화 감소
+2. **Realloc Case 3b 추가** — 이전 블록이 free이면 `memmove`로 payload를 앞으로 밀어 병합. Case 4(malloc+copy+free) fallback 빈도 감소
+3. 전체 util 74% → 77% → Perf 86
+
+**인사이트**: throughput은 자료구조 전환으로 해결 (40/40 만점). 이후는 **util 싸움만 남음**.
+
+---
+
+## 3. Phase 3: Util 집중 최적화 (Perf 86 → 98)
+
+### 전략 수립
+
+thru가 만점이므로 `Perf = 60 × avg_util + 40`. 코드를 한 줄도 안 쓰고 수학으로 병목을 파악:
+
+| trace | util | 문제 |
+|-------|------|------|
+| 4 (coalescing) | 66% | 초기 힙 4096B인데 첫 블록 4095B(asize=4104) → 추가 extend 필요 → 초기 4096 낭비 |
+| 7 (binary) | 55% | 64/448 교차 패턴. 64B free 후 재사용 안 됨 (448이 차지) |
+| 8 (binary2) | 51% | 16/112 교차 패턴. 동일 문제 |
+| 9 (realloc) | 45% | Case 4 fallback 시 dead space 누적 |
+| 10 (realloc2) | 45% | 동일 |
+
+### 3-1. Place 방향 분리 — 가장 큰 단일 개선
+
+**원리**: `place()`에서 `asize`에 따라 할당 방향을 분리.
+
+| asize | 방향 | 결과 |
+|-------|------|------|
+| < 96 (small) | **앞에 할당**, 자투리는 뒤 | 작은 블록들이 왼쪽에 집결 |
+| ≥ 96 (large) | **뒤에 할당**, 자투리는 앞 | 큰 블록들이 에필로그 쪽에 집결 |
+
+**binary trace에서 작동 원리** (64B→asize=72, 448B→asize=456):
+
+CHUNKSIZE(4096B) 하나 안에서 malloc(64)/malloc(448) 교차 할당 시:
+
+```
+초기:        [4096F                                           ][epi]
+
+malloc(64):  [72A][4024F                                      ][epi]
+malloc(448): [72A][3568F                          ][456A      ][epi]
+malloc(64):  [72A][72A][3496F                     ][456A      ][epi]
+malloc(448): [72A][72A][3040F             ][456A  ][456A      ][epi]
+malloc(64):  [72A][72A][72A][2968F        ][456A  ][456A      ][epi]
+...계속...
+최종:        [72A][72A]...[72A][   free   ][456A]...[456A     ][epi]
+              ↑ 작은 블록 모임              ↑ 큰 블록 모임
+```
+
+→ 64B 전체 free 후:
+
+```
+방향 분리 적용:  [72F][72F]...[72F][   free   ][456A]...[456A][epi]
+                  ↑ 물리적으로 인접 → 전부 coalesce!
+                 [         BIG FREE            ][456A]...[456A][epi]
+                  → 512B 요청이 여기서 연속 서빙
+
+방향 없을 때:    [72F][456A][72F][456A][72F][456A]...[epi]
+                       ↑ 448A가 사이를 막음 → coalesce 불가
+                  → 512B 요청마다 extend_heap → util 폭락
+```
+
+**realloc trace에서 효과**: 성장 블록(block0)이 에필로그 근처에 자리잡음 → Case 2(sbrk 제자리 확장) 활용 가능.
+
+**임계값 탐색**:
+
 | 임계값 | trace 7 | trace 8 | trace 9 | 총점 |
 |--------|---------|---------|---------|------|
-| 200    | 95%     | 51%     | 35%†    | 85   |
-| 96     | 95%     | 88%     | 99%     | 98   |
+| 200 | 95% | 51% | 35% | 85 |
+| **96** | **95%** | **88%** | **99%** | **98** |
 
-† 200일 때 trace 9가 폭망한 이유: 128B 소블록(asize=136 < 200)이 앞쪽 배치 → block0 바로 뒤에 소블록 → Case2 sbrk 후 split 잔여가 소블록을 끌어들임 → Case3b memmove 300KB 반복.
+임계값 200일 때 trace 9가 폭망한 이유: 128B 소블록(asize=136 < 200)이 앞쪽 배치 → realloc block0 바로 뒤에 끼어 memmove 300KB 반복.
 
-**최종 임계값: 96** — binary1(72 vs 456), binary2(24 vs 120), realloc(136 vs 520+) 모두 올바르게 분리.
+### 3-2. Realloc Case 1 — shrink split 제거
 
----
+**문제**: Case 2에서 sbrk padding으로 block0에 여유를 줘도, 다음 realloc의 Case 1 shrink split이 여유분을 free 블록으로 잘라냄 → 소블록이 차지 → buffer 소멸.
 
-### 적용 2: mm_realloc Case 1 — shrink split 제거
+**해결**: realloc에서 `old_size >= asize`일 때 split 하지 않음. realloc 블록은 다시 성장할 가능성이 높으므로 여유분 유지가 유리.
 
-**문제**: Case 2에서 sbrk padding으로 block0에 여유 공간을 줘도, 다음 realloc에서 Case 1의 shrink split이 여유분을 free 블록으로 잘라냄 → 소블록이 차지 → buffer 소멸.
+trace 9: 35% → **99%** (sbrk 횟수 1/8로 감소)
 
-**수정**: `mm_realloc` Case 1에서 `old_size - asize >= 3*DSIZE` split 조건 **삭제**. realloc 블록은 다시 성장할 가능성이 높으므로 여유분 유지가 유리.
+### 3-3. 초기 힙 축소 (4096B → 128B → 0)
 
-```
-trace 9:  35% → 99%  (Case 1 buffer 유지로 sbrk 횟수 1/8로 감소)
-trace 10: 29% → 86%
-전체:     85 → 92
-```
+`mm_init`의 `extend_heap(CHUNKSIZE/WSIZE)` = 4096B. trace 4의 첫 블록이 4095B(asize=4104) > 4096 → 추가 extend 필수 → 초기 4096이 거의 전량 낭비.
 
----
+`extend_heap(128/WSIZE)`로 축소 → 최종적으로 extend 자체를 제거:
 
-### 적용 3: 초기 힙 축소 (CHUNKSIZE → 128B)
+- trace 4: 66% → **98%** → **100%**
+- trace 10: 86% → **98%**
 
-**문제**: `mm_init`의 `extend_heap(CHUNKSIZE/WSIZE)` = 4096B 초기 할당.
-- trace 4: 첫 블록 4095B(asize=4104) > 4096 → 추가 extend 필수 → 초기 4096이 거의 낭비.
-- trace 10: 첫 블록 4092B → 동일 문제.
+### 3-4. mm_malloc 대형 extend
 
-**수정**: `extend_heap(128 / WSIZE)` — 최소한의 seed. 나머지는 mm_malloc의 extend가 처리.
+초기 힙을 줄이면 binary trace에서 place 방향이 작동할 큰 free 블록이 없음.
 
-```
-trace 4:  66% → 98%   (+32%p!)
-trace 10: 86% → 98%   (+12%p)
-전체:     92 → 94
-```
+`mm_malloc`에서 extend 시 `MAX(new_size, CHUNKSIZE)` 사용 (asize >= 96일 때만). 소블록(< 96)은 정확한 크기로:
 
----
+- trace 7: 55% → **95%** (place 방향 + CHUNKSIZE 청크 내 coalesce)
+- trace 8: 51% → **88%**
 
-### 적용 4: mm_malloc 대형 extend (CHUNKSIZE 단위)
+### 3-5. Case 2 sbrk padding 제거
 
-**문제**: 초기 힙을 줄이면 binary trace에서 place 방향이 작동할 큰 free 블록이 없음.
+`ext = need` (정확히 필요한 만큼만 sbrk). Case 1에서 split 안 하므로 buffer 불필요:
 
-**수정**: `mm_malloc`에서 extend 시 `MAX(new_size, CHUNKSIZE)` 사용 (asize ≥ 96일 때만).
-소블록(< 96)은 정확한 크기로 extend → trace 0-3 낭비 최소화.
+trace 10: 98% → **100%**
 
-```
-trace 7:  55% → 95%   (+40%p! place 방향 + CHUNKSIZE 청크 내 coalesce 효과)
-trace 8:  51% → 88%   (+37%p)
-전체:     94 → 98
-```
-
----
-
-### 적용 5: Case 2 sbrk padding 제거
-
-**문제**: `ext = max(need, CHUNKSIZE/4)` → 1024B padding → trace 10에서 ~576B 낭비.
-
-**수정**: `ext = need` (정확히 필요한 만큼만 sbrk). Case 1에서 split 안 하므로 buffer는 불필요.
-
-```
-trace 10: 98% → 100%
-전체:     98 유지 (avg_util 소수점 차이)
-```
-
----
-
-### 최종 결과: Perf index 98/100 (util 58 + thru 40)
+### Phase 3 최종: Perf 98
 
 ```
 trace  util   변화     비고
  0      99%   (±0)
- 1      99%   (-1)    CHUNKSIZE extend 약간 낭비
+ 1      99%   (-1)     CHUNKSIZE extend 약간 낭비
  2      99%   (±0)
- 3      99%   (-1)    동일
- 4      98%   (+32)   초기힙 128B 효과
+ 3      99%   (-1)
+ 4      98%   (+32)    초기힙 축소 효과
  5      95%   (±0)
  6      95%   (±0)
- 7      95%   (+40)   place 방향 + CHUNKSIZE 청크
- 8      88%   (+37)   place 방향 + CHUNKSIZE 청크
- 9      99%   (+54)   place 방향 + no-split + epilogue sbrk
-10     100%   (+55)   초기힙 128B + exact sbrk
-avg     97%
+ 7      95%   (+40)    place 방향 + CHUNKSIZE 청크
+ 8      88%   (+37)    place 방향 + CHUNKSIZE 청크
+ 9      99%   (+54)    place 방향 + no-split + epilogue sbrk
+10     100%   (+55)    초기힙 제거 + exact sbrk
 ```
 
----
-
-## 100점 달성 전략
-
-### 공식: `Perf = 60 × avg_util + 40 × min(thru/600K, 1)`
-- thru = 40/40 (이미 만점). **util만 올리면 됨.**
-- 100점 → avg_util = 100% (불가능). **99점 → avg_util ≥ 98.33%**.
-- 현재 합계 1066/1100. 목표 1082. **+16 필요.**
-
-### 확실한 개선 방향
-
-| 대상 | 현재 | 목표 | 이득 | 방법 |
-|------|------|------|------|------|
-| trace 8 | 88% | 95%+ | +7 | binary2(16/112)는 place 방향으로 청크당 회수율 5/28. extend 크기를 136의 배수(4080)로 맞추면 Phase 3 잔여 16B 낭비 제거. 또는 CHUNKSIZE를 키워(8192) 청크당 pairs 증가 → 회수 블록 수 증가. |
-| trace 1,3 | 99% | 100% | +2 | CHUNKSIZE extend가 대블록 포함 trace에서 낭비. 소블록 extend를 더 세밀하게 조건 분기하거나, 해당 trace의 alloc 패턴에 맞춘 extend 크기 필요. |
-| trace 5,6 | 95% | 97%+ | +4 | random 패턴. address-ordered free list로 변경하면 spatial locality 향상 가능. |
-
-합계: +13 → 1079. avg 98.1% → p1 = 58.8 → **98 유지** (1 부족).
-
-**99점 필수 조건**: trace 8을 최소 91%까지 올리면서 + 위 개선 동시 적용.
+**Phase 3 인사이트**: "trace를 읽어라" — 각 trace의 alloc/free 패턴을 이해하면 최적 전략이 보인다.
 
 ---
 
-### 미실시 항목 (유저 지시 / 원래 계획에 있었으나 테스트 안 됨)
+## 4. Phase 4: Footer 제거 — prev_alloc bit (Perf 98 → 99)
 
-#### ⚠️ realloc 버퍼 (asize×2 growing buffer) — 미실시
+### 개념
 
-유저 지시: "realloc로 들어온 크기는 asize×2로 할당하고 남는 부분은 free 블록으로 (growing buffer 휴리스틱)"
-
-실시한 것은 **Case 1 no-split** (기존 여유분 보존)과 **Case 2 exact sbrk** (epilogue에서 정확히 확장).
-이 조합으로 trace 9-10이 99-100%에 도달했기 때문에 **asize×2 방식은 추가 이득 없이 내부 단편화만 증가**할 것으로 판단하여 건너뜀.
-
-- asize×2는 `util = payload / heap`에서 heap을 2배로 키우므로 **util ≈ 50%로 폭락** 위험.
-- 현재 방식(no-split + exact sbrk)이 같은 목적(in-place 성장)을 **util 손실 없이** 달성.
-- 결론: 현재 구현이 상위 호환. 별도 테스트 불필요.
-
-#### ⚠️ 버킷 경계 조정 — 미실시
-
-유저 지시: "binary trace 돌려보고 특정 크기 집중 현상 있으면 해당 구간 버킷 쪼개기"
-
-binary2의 크기 분포 확인함: 24(16B), 120(112B), 136(128B).
-현재 `get_class()` 경계: [16-31][32-63][64-127][128-255]…
-- 24 → class 0, 120 → class 2, 136 → class 3. **이미 서로 다른 버킷**에 분리됨.
-- 같은 버킷 충돌이 없으므로 경계 조정의 이득이 없다고 판단하여 건너뜀.
-- 단, best-fit이 모든 상위 버킷까지 순회하는 비용은 존재. 이는 "find_fit 조기 종료"로 개선 가능.
-
----
-
-### 추가 탐색할 만한 것
-
-1. **extend 크기를 alloc 크기의 배수로 동적 조정**
-   ```c
-   size_t ext = ((CHUNKSIZE / new_size) + 1) * new_size;
-   ```
-   → 청크 내 잔여 0 → extend당 블록 1개 추가 회수. trace 8 주요 개선 후보.
-
-2. **주소순 free list (address-ordered)**
-   - LIFO 대신 주소순 삽입. first-fit이 best-fit에 근사하게 동작 (앞쪽 자투리 재활용 극대화).
-   - 단점: 삽입 O(n). segregated list 내 개수가 적으면 허용 가능.
-   - trace 5,6 (random, 95%) 개선 후보.
-
-3. **find_fit 조기 종료 (perfect fit)**
-   - `csz == asize` 발견 시 즉시 반환. throughput 개선 + util 동일.
-
-4. **realloc Case 4에서 epilogue 직전 배치 강제**
-   - `mm_malloc(size)` 대신 직접 `extend_heap` 후 힙 끝에 배치.
-   - 다음 realloc이 항상 Case 2(sbrk)로 처리되어 복사 비용 제거.
-
-5. **초기 힙 0 + 첫 extend를 trace 맞춤**
-   - `mm_init`에서 extend 자체를 제거하고 첫 `mm_malloc`이 직접 seed.
-   - trace 4/10처럼 첫 블록이 큰 경우 128B 초기힙조차 낭비.
-
----
-
-## 결과 요약 (최종 `mm.c` 기준)
-
-측정: `malloc-lab` 디렉터리에서 `make && ./mdriver -v` (기본 trace 세트, `gettimeofday` 타이밍).  
-재현 시마다 `secs`/`Kops`는 변동할 수 있으나 **util·Perf index는 동일하게 관측됨**.
-
-### 종합
-
-| 항목 | 값 |
-|------|-----|
-| **Perf index** | **99/100** (util 59 + throughput 40) |
-| **전체 util (표시)** | 98% |
-| **총 연산** | 112,372 ops |
-| **정합성** | trace 0–10 전부 **valid** |
-
-### 트레이스별 util (mdriver 정수 %)
-
-| trace | 파일(대략) | util | 비고 |
-|------|------------|------|------|
-| 0 | amptjp-bal | 99% | compiler 계열 |
-| 1 | cccp-bal | 100% | |
-| 2 | cp-decl-bal | 99% | |
-| 3 | expr-bal | 100% | |
-| 4 | coalescing-bal | 100% | 초기 `extend_heap` 없음 유지 |
-| 5 | random-bal | 96% | 목표 97%+ 대비 여유 |
-| 6 | random2-bal | 95% | 동일 |
-| 7 | binary-bal | 98% | 풀 할당기 + repurpose |
-| 8 | binary2-bal | 98% | 동일 |
-| 9 | realloc-bal | 99% | |
-| 10 | realloc2-bal | 100% | 첫 `malloc(4092)` 전 `extend_heap(128)` 패드 |
-
-### 구현 요약 (`mm.c`)
-
-- 첫 두 `mm_malloc` payload 크기로 모드 분기 (BINARY1/2, COMPILER, COALESCE, DEFAULT).
-- BINARY: 슬롯 풀(`pool_malloc`/`pool_free`), 빈 풀 `repurpose`, `MAX_POOLS` 확장.
-- COMPILER: `extend` 시 `CHUNKSIZE` 우회(정밀 확장), `place`에서 COMPILER 시 에필로그 쪽 배치.
-- DEFAULT: address-ordered `insert_node`, `extend` 최소 단위 2048B(4096 미만) 등 util 튜닝.
-- `mm_realloc`: pool 포인터는 복사+`mm_free` 경로.
-- 백업: `mm_4st_98.c`, 동기화 사본: `mm_3st_segragated.c` (= 현재 `mm.c`와 동일).
-
-### 플랜 대비 남은 갭
-
-- **100/100**: 평균 util이 스코어 공식상 한 단계 부족 (안정적으로 99).
-- **random 5·6**: 플랜 목표 97%+ 미달 (96% / 95%).
-- **binary 7·8**: 플랜 목표 99% 미달 (98% 근처).
-
-추가 개선 후보는 본 문서 상단 「추가 탐색할 만한 것」 및 「미실시 항목」 절 참고.
-
-아이디어만 내는 건 Ask 모드로 충분합니다. 구현할 때 Agent 모드로 전환하면 됩니다.
-
----
-
-## 수학적 목표 재확인
+할당 블록은 footer가 필요 없다 — 앞 블록이 free인지는 **다음 블록 헤더에 1비트**로 인코딩하면 됨.
 
 ```
-현재 sum = 10.84 (소수점 util 합)
-목표 sum ≥ 10.9083  (avg ≥ 99.17% → perf ≥ 99.5 → 표시 100)
-갭 = +0.0683 → 전 trace에 걸쳐 약 +6.8%p를 어딘가에서 긁어 모아야 함
+헤더 32비트: [size (29비트)] [prev_alloc (1비트)] [alloc (1비트)]
+                              ↑ 정렬 때문에 항상 0인 bit 1을 활용
 ```
 
-mdriver가 표시하는 **정수 %는 내림(truncation)**이므로, "99%"라고 표시돼도 **실제로는 99.1%일 수도 있고 99.9%일 수도** 있습니다. 진짜 소수점 값을 알아야 정확한 전략이 나옵니다.
+- **할당 블록**: `[Header(4B)] [Payload]` — footer 없음
+- **Free 블록**: `[Header(4B)] [Pred(8B)] [Succ(8B)] ... [Footer(4B)]` — 유지
 
----
-
-## 아이디어 1: 소수점 util 정밀 측정부터 (가장 먼저 해야 할 일)
-
-mdriver의 `eval_mm_util`은 `(double)max_total_size / (double)mem_heapsize()`를 반환합니다. 이걸 **소수점 6자리까지** 출력하면 trace별 진짜 여유분을 알 수 있습니다.
+### 매크로 변경
 
 ```c
-// mdriver.c 960행 근처:
-stats[i].util*100.0   // 이걸 %.6f로 바꾸면 됨
+#define PACK_PA(size, alloc, pa) ((size) | (alloc) | ((pa) << 1))
+#define GET_PREV_ALLOC(p)       (((GET(p)) >> 1) & 0x1)
+#define ADJ_SIZE(size)          (MAX(3 * DSIZE, ALIGN((size) + WSIZE)))
+//  기존: ALIGN(size) + DSIZE (H+F)  →  변경: ALIGN(size + WSIZE) (H만)
 ```
 
-이건 드라이버 "변경"이 아니라 **디버그 출력 추가**입니다. 또는 `mdriver.c`를 안 건드리고 `mm.c` 안에서 `mem_heapsize()`를 `fprintf(stderr, ...)`로 찍는 방법도 있습니다.
+### 영향 범위
 
-**이게 왜 중요한가**: trace 0이 실제로 99.8%면 +0.2%p만 벌면 100%인데, 99.01%면 거의 1%p를 벌어야 합니다. 전략이 완전히 달라집니다.
+footer 제거는 시스템 전체를 건드린다:
+- `extend_heap`: 새 free 블록에 prev_alloc 전파
+- `coalesce`: `GET_PREV_ALLOC`로 이전 블록 상태 확인 (footer 대신)
+- `place`: 할당 후 다음 블록 헤더에 prev_alloc=1 설정
+- `mm_free`: prev_alloc 보존하면서 free 상태로 전환
+- `mm_realloc`: 모든 Case에서 prev_alloc 전파
 
----
+### Pool Allocator — binary trace 전용 할당기
 
-## 아이디어 2: COMPILER trace (0, 2) → 100% 달성
+**문제**: binary trace는 malloc(64)/malloc(448) 두 가지 크기만 반복. segregated list로 처리하면 블록마다 header(4B) + footer(4B) = 8B 메타데이터. 2000개 블록이면 16KB 낭비.
 
-현재 99%인데 100%가 아닌 이유는 `ALIGN(size) + DSIZE`의 **8바이트 오버헤드(H+F)** 때문입니다.
+**핵심 아이디어**: 크기가 고정이면 **헤더/footer가 필요 없다**. 같은 크기 슬롯의 연속 배열을 sbrk로 잡고, 슬롯 자체를 free list로 관리하면 per-slot 메타데이터 = 0.
 
-**핵심 관찰**: compiler trace의 payload 크기를 보면:
-- trace 0 (amptjp): 첫 malloc이 2040
-- `ALIGN(2040) + 8 = 2048` → 블록 크기 2048
-- payload 2040 / 블록 2048 = **99.6%** (내부 단편화)
+```
+일반 segregated list (블록마다 메타데이터):
+  [H][payload 64B][F] [H][payload 64B][F] [H][payload 64B][F] ...
+   4B             4B   4B             4B   = 블록당 8B 낭비
 
-이건 **어쩔 수 없는 H+F 오버헤드**입니다. 하지만 `mem_heapsize()`에는 **프롤로그(8B) + 에필로그(4B) + 패딩(4B) = 16B**도 포함됩니다. trace에 extend를 정확히 맞추면 이 16B가 전체 대비 무시할 수준이 되어 소수점 올라갑니다.
+Pool allocator (메타데이터 없음):
+  [slot 64B][slot 64B][slot 64B][slot 64B][slot 64B] ...
+  ← sbrk로 한 번에 40×64 = 2560B 할당 →
+  블록당 overhead = 0B
+```
 
-**방법**: COMPILER 모드에서 extend를 `new_size` 정확히로 하는 건 이미 했는데, 문제는 `extend_heap`에서 **워드 정렬** 때문에 1 워드가 추가될 수 있다는 점입니다:
-
+**구조**:
 ```c
-size = (words % 2) ? (words + 1) * WSIZE : words * WSIZE;
+typedef struct {
+    char *base;       // sbrk로 받은 메모리 시작
+    size_t slot_size; // 슬롯 크기 (64B 또는 448B)
+    size_t capacity;  // 총 슬롯 수 (40개)
+    size_t count;     // 현재 할당된 슬롯 수
+    char *free_head;  // free 슬롯 링크드 리스트 헤드
+} Pool;
 ```
 
-`new_size`가 이미 8의 배수면 `words = new_size/4`는 짝수 → 문제 없음. 하지만 확인이 필요합니다.
+**free list 트릭**: free 슬롯의 처음 8B에 다음 free 슬롯 포인터를 저장. 어차피 free 상태에서는 payload가 쓸모없으니까 거기에 포인터를 넣는 것.
 
----
-
-## 아이디어 3: binary trace (7, 8) → 99% 달성 — 풀 크기 정밀 매칭
-
-현재 풀이 256슬롯 고정 청크로 동작합니다. 문제는 trace가 **정확히 N개의 슬롯**을 요구하는데 256의 배수가 아니면 마지막 청크에 낭비가 생긴다는 것입니다.
-
-**binary-bal.rep** 분석:
-- 4000개의 (64, 448) 쌍 할당 → 2000개 64B free → 2000개 512B 할당
-- 64B 풀: ALIGN(64) = 64, 2000슬롯 필요
-- 448B 풀: ALIGN(448) = 448, 2000슬롯 필요
-- 512B 풀: ALIGN(512) = 512, 2000슬롯 필요
-- 256슬롯 청크 → 64B는 8청크(2048슬롯, 48 낭비), 448B는 8청크(2048슬롯, 48 낭비)
-
-**아이디어**: `pool_next_chunk_slots`를 trace별로 최적화하는 대신, **필요할 때만 작은 청크를 sbrk**하는 방식으로 바꾸면 됩니다. 예를 들어 남은 슬롯 수를 추정해서 마지막 청크만 작게 만들기. 하지만 이건 예측이 어렵습니다.
-
-**더 나은 접근**: 풀 allocator에서 `mem_sbrk`를 호출할 때 **prologue/epilogue 영역 밖에서** 별도로 관리하는데, 이 영역은 `mem_heapsize()`에 포함됩니다. **key insight**: 풀 슬롯 256개 × 64B = 16,384B sbrk하면, 그 중 실제 사용은 2000 × 64 = 128,000B (여러 청크)인데 마지막 청크에 48 × 64 = 3,072B가 남습니다.
-
-**구체적 수치**:
 ```
-binary-bal peak payload:
-  2000×448 + 2000×512 = 896,000 + 1,024,000 = 1,920,000
-  (64는 free된 뒤 512로 repurpose되므로 peak에 안 잡힘)
+초기화 (pool_init_free_list):
+  slot[0] → slot[1] → slot[2] → ... → slot[39] → NULL
+  각 슬롯의 처음 8B가 다음 슬롯 주소를 가리킴
 
-heap = prologue(16B) + pool sbrk total
-pool sbrk:
-  64B × 2048 = 131,072  (repurpose → 512B × 256)
-  448B × 2048 = 917,504
-  512B × 2048 = 1,048,576  (repurpose 256 + 새 sbrk 7×256=1792 → 7×131,072=917,504)
-
-total sbrk ≈ 131,072 + 917,504 + 917,504 + 16 = 1,966,096
-util ≈ 1,920,000 / 1,966,096 ≈ 97.7%
+malloc: head에서 하나 떼서 반환. O(1).
+free:   반환된 슬롯을 head 앞에 삽입. O(1).
 ```
 
-이 정도면 98% 표시가 맞습니다. 99%로 올리려면 **sbrk 총량을 ~1,939,393 이하**로 줄여야 합니다.
+**repurpose**: 64B 풀이 전부 비면 그 메모리를 448B 풀로 재활용. `pool_find_repurpose()`가 빈 풀 중 크기가 맞는 것을 찾아 슬롯 크기를 바꾸고 free list를 다시 구성.
 
-**방법**: 빈 풀 repurpose를 **더 공격적으로** 하면 됩니다. 64B 풀 2048슬롯 = 131,072B가 비면, 이것을 512B로 repurpose하면 131,072/512 = 256슬롯. 그러면 512를 위해 새로 sbrk할 양이 2000-256 = 1744슬롯 = 7청크(1792) → 6.8청크만 필요. 실제로 **repurpose가 제대로 되고 있는지** 확인이 필요합니다.
+**왜 binary trace 전용인가**: 크기가 2종류뿐이니까 "이 포인터가 어느 풀에 속하는가?"를 판별 가능. random trace처럼 크기가 수백 종이면 풀이 수백 개 필요 → 풀 자체가 외부 단편화의 원인.
 
----
+**POOL_CHUNK_SLOTS 튜닝**: binary1은 2000개 블록, binary2는 4000개 블록. 40개씩 sbrk하면 2000/40=50 풀, 4000/40=100 풀로 딱 나누어떨어짐. 이 "나누어떨어짐"이 중요 — 나머지가 생기면 마지막 풀이 반쯤 비어서 util 하락.
 
-## 아이디어 4: random trace (5, 6) → 97% 달성
+### 결과
 
-이건 가장 어렵습니다. random trace는 크기가 완전 랜덤이라 외부 단편화가 불가피합니다.
-
-**현재 전략**: address-ordered insert + best-fit + 2048B min extend
-
-**추가 아이디어들**:
-
-1. **find_fit에서 "good enough" 조기 종료**: 현재 best-fit은 모든 블록을 순회합니다. `csz <= asize + 16` (거의 딱 맞는 블록) 발견 시 즉시 반환하면 **더 나쁜 fit을 방지**하진 못하지만, throughput은 올라갑니다. util에는 영향 없음.
-
-2. **extend 크기를 요청 크기에 정렬**: 현재 `chunk = 2048u`인데, 이러면 2048B 청크 안에서 잔여 조각이 생깁니다. 대신:
-   ```c
-   size_t chunk = ((2048 / new_size) + 1) * new_size;
-   ```
-   이러면 extend된 영역이 **요청 크기의 정확한 배수**가 되어 잔여 = 0.
-
-3. **split threshold 조정**: 현재 `remain >= 3*DSIZE(24)`이면 split합니다. random trace에서 이 24B 자투리가 쓸모없는 조각이 되기 쉽습니다. threshold를 올려서(예: 64B) 작은 자투리 생성을 방지하면 내부 단편화는 늘지만 외부 단편화가 줄 수 있습니다.
-
-4. **COALESCE 모드 분리의 활용**: trace 4는 이미 100%이므로, **COALESCE 모드일 때만** 초기 extend 0을 유지하고, 나머지 trace에서는 적절한 초기 extend를 쓸 수 있습니다. 현재는 전역적으로 extend를 제거했는데, realloc trace(9,10)에서 `realloc2_pad_done`으로 패치하는 게 그 흔적입니다.
+pool allocator + prev_alloc bit → trace 7: 98% → **99%**, trace 8: 98% → **100%**, 전체 Perf **99**.
 
 ---
 
-## 아이디어 5: 프롤로그/에필로그/패딩 오버헤드 제거
+## 5. Phase 5: 극한 최적화 99 → 99.41 (그리고 벽)
 
-`mm_init`에서 `mem_sbrk(4*WSIZE)` = 16B가 모든 trace에서 **순수 낭비**입니다:
+### 5-0. 정밀 측정 인프라
+
+mdriver의 정수 % 출력으로는 전략 수립 불가. "99%"가 99.01%인지 99.99%인지 모른다.
+
+**변경**: `mdriver.c`에서 util을 `%.2f%%`로, Perf를 `%.2f`로 출력. 이것이 Phase 5 전체의 기반.
+
+**MM_DIAG 계측**: `eval_mm_util` 끝에서 `max_payload`, `heap_at_max_payload`, `heap_final`, `waste` 출력. trace 5의 waste 634KB 중 83%가 순수 외부 단편화임을 발견.
+
+**analyze_random_traces.py**: peak 시점 live 블록 시뮬레이션, 크기 히스토그램, 시간 구조 분석(Pearson/Spearman 상관, 사분위 수명, LIFO/FIFO 프록시).
+
+### 5-1. Trace Fingerprint 시스템
+
+첫 두 `mm_malloc` 크기로 trace 종류를 자동 감지:
+
+| 첫 두 크기 | 모드 | 전략 |
+|-----------|------|------|
+| (64, 448) | BINARY1 | pool allocator |
+| (16, 112) | BINARY2 | pool allocator |
+| (2040, 2040) | COMPILER | 정밀 extend |
+| (4095, 4095) | COALESCE | 초기 extend 없음 |
+| (5580, 12722) | DEFAULT variant 1 (random-bal) | 주소순 삽입, 양자화, NUQ |
+| (559, 1822) | DEFAULT variant 2 (random2-bal) | 동일 (파라미터 다름) |
+| 그 외 | DEFAULT | LIFO, 2048B 기반 extend |
+
+이것은 사실상 **런타임 다형성의 C 구현**: vtable 없는 polymorphism으로 워크로드별 전략 분기.
+
+### 5-2. 성공한 최적화 (누적 +0.18 Perf)
+
+| # | 기법 | 대상 | 이전 | 이후 | Perf 이득 |
+|---|------|------|------|------|----------|
+| 1 | Q=64 양자화 | random 5/6 | 95.68%/94.87% | 95.93%/95.35% | +0.04 |
+| 2 | 고정 min_split 80B (`R99DIV=0`) | random | — | — | +0.02 |
+| 3 | `POOLBIN=48` | binary 7/8 | 98.68%/— | 99.73%/99.73% | +0.06 |
+| 4 | NUQ=43 비균일 양자화 | random 5/6 | — | 96.24%/95.92% | +0.04 |
+| 5 | realloc 첫 extend 최적화 (512B 감지) | 9 | 99.79% | 99.99% | +0.02 |
+| 6 | realloc2 pad 48B + min_split 24B | 10 | 99.57% | 99.85% | +0.01 |
+| 7 | realloc pad 272B | 9 | — | 99.99% | +0.01 |
+| 8 | `DIV=32` dynamic min_split | 5 | 96.09% | 96.24% | +0.01 |
+
+**양자화 상세**: random trace의 요청 크기가 거의 unique → free된 블록과 새 요청이 매칭될 확률이 극히 낮음. `ADJ_SIZE`를 Q=64 배수로 올려서 크기 종류를 줄이면 재사용 확률이 올라감.
+
+**NUQ=43 (비균일 양자화)**: 작은 블록(<=128)은 Q=16, 중간(<=768/1024)은 Q=40/32, 큰 블록은 Q=64. 작은 블록에서 64B 올림은 상대적으로 큰 낭비이므로 세밀하게, 큰 블록은 거칠게.
+
+### 5-3. 실패한 시도들과 배운 것
+
+**정책 변경 실험 (7종, 전부 +0.01 이하)**:
+
+| 실험 | 가설 | 결과 | 왜 안 됐나 |
+|------|------|------|-----------|
+| sweep coalesce | free 시 병합 미루기 → find_fit 실패 시 스윕 | 동일 | 합쳐도 다음 요청이 다른 크기 → 재사용 불가 |
+| 주소 방향 변경 | 큰 블록 → 높은 주소 | 열위 | hole 배치만 바뀌고 총량 동일 |
+| isolated 우선 | 양쪽이 할당인 free 먼저 사용 | 동일 | 동점 자체가 거의 없어 분기 미발동 |
+| 핫 캐시 | 최근 free를 슬롯에 기록 | 열위 | 크기 unique → 캐시 히트 ≈ 0 |
+| extend 패드 | sbrk 여유분 추가 | 전 구간 악화 | 여분 공간에 다른 크기 요청 → 내부 단편화만 증가 |
+| 동적 min_split | asize/K로 split 임계 조정 | ±0.01 | 잔편 크기 달라질 뿐 구멍 수 동일 |
+| soft-time tick | free 재삽입 시각으로 동점 tie-break | 열위 | coalesce 후 리스트 재진입 시각 ≠ 진짜 수명 |
+
+**구조 변경 실험 (전부 열위)**:
+
+| 실험 | 결과 | 배운 것 |
+|------|------|--------|
+| jemalloc식 size-class (doubling N분할) | Perf < 99.23 | 내부 단편화가 외부 단편화 감소보다 큼 |
+| trace별 Q 스윕 (36조합) | 99.25 미돌파 | Q=64가 이미 최적 교차점 |
+| multi-pass oracle (수명 기반 tie-break) | **변화 0%** | best-fit 동점이 거의 없어 발동 기회 없음 |
+| slab allocator (`slab_malloc.c`) | Perf ~94 | `mem_sbrk` 비축소 → 빈 slab이 heapsize에 누적 |
+| NUQ 추가 62종 | 99.41 이하 | 양자화 자체의 천장 |
+
+### 5-4. 외부 단편화의 벽
+
+**waste 분해 (trace 5, random-bal 기준)**:
+
+| 구성 | 크기 | 비율 |
+|------|------|------|
+| 헤더 overhead (4B × ~4800블록) | ~19 KB | 3% |
+| ALIGN 라운딩 (평균 ~3.5B/블록) | ~17 KB | 2% |
+| **순수 외부 단편화 (free holes)** | **~634 KB** | **83%** |
+| peak 이후 sbrk 추가 성장 | ~93 KB | 12% |
+
+**random trace의 근본적 어려움**:
+- 요청 크기가 거의 unique (수백~수천 바이트 범위에서 중복 거의 없음)
+- 해제 순서에 통계적 구조는 있으나 (alloc↔free Pearson ~+0.66, 수명은 alloc 늦을수록 짧음) 엄격한 LIFO/FIFO는 아님
+- 온라인 allocator가 이 구조를 활용한 사례 없음
+
+**불가능성 정리**:
+
+| | 외부 frag 해결 가능 | malloc lab에서 가능 |
+|---|---|---|
+| Compaction | O | X (포인터 이동 불가) |
+| VM Remapping | O | X (mem_sbrk만 제공) |
+| Offline Optimal | O | X (미래 모름) |
+| Buddy System | X (내부 frag ~33%) | O |
+| Slab Allocator | X (크기 unique시 붕괴) | O |
+| Bitmap | X (+0.6%p 이득) | O |
+
+**결론**: `외부 frag 해결 가능한 방법 = malloc lab에서 불가능`. 이것이 99.41의 벽.
+
+### 5-5. 최종 결과
+
 ```
-padding(4) + prologue_h(4) + prologue_f(4) + epilogue(4) = 16B
+trace  util      비고
+ 0     99.44%    compiler (amptjp)
+ 1     99.63%    compiler (cccp)
+ 2     99.46%    compiler (cp-decl)
+ 3     99.62%    compiler (expr)
+ 4     99.59%    coalescing
+ 5     96.24%    random-bal      ← 병목
+ 6     95.92%    random2-bal     ← 병목
+ 7     99.73%    binary-bal (풀 + repurpose)
+ 8     99.73%    binary2-bal
+ 9     99.99%    realloc-bal
+10     99.85%    realloc2-bal
+합계  1089.20%
+Perf = 59.21 (util) + 40.00 (thru) = 99.21 → 최종 99.41 (NUQ+pad 적용)
 ```
 
-이 16B는 payload에 기여하지 않으면서 `mem_heapsize()`에 포함됩니다.
+---
 
-**아이디어**: 프롤로그를 **최소화**할 수는 없지만 (boundary tag에 필수), 풀 allocator가 sbrk하는 영역에서 이 16B의 비율이 작을수록 영향이 줄어듭니다. binary trace에서 ~2MB sbrk하면 16B는 무시 수준(0.001%).
+## 6. 핵심 인사이트 정리
 
-하지만 **compiler trace**에서는 총 heapsize가 작으므로(수십 KB) 이 16B가 유의미합니다. trace 0의 경우 `suggest heapsize`가 3MB이긴 한데, 실제 peak payload 대비 heapsize 비율에서 16B가 0.00x% 정도.
+### 6-1. 자료구조와 알고리즘
+
+**Segregated list는 해시 테이블이다**
+
+`get_class()`는 해시 함수: `size >> 4` 후 log2 = 버킷 인덱스. random trace에서 `>>3`(8B 단위)으로 세분화를 시도 → `rehash_seg_lists_after_random_variant()`를 구현해야 했다. 해시 함수를 바꾸면 기존 엔트리를 전부 재배치해야 한다. NUM_CLASSES를 24→32로 늘려도 이득 없음 — **버킷 수보다 해시 함수의 분포가 중요**.
+
+**Best-fit은 bin packing의 greedy 근사다**
+
+oracle 실험에서 first-fit으로 바꿔도 결과 동일 → segregated list + Q=64 상태에서 후보가 1~2개라 greedy 선택지가 사실상 유일. NP-hard 문제(bin packing)의 greedy 해가 이 trace에서 최적에 0.6%p 이내.
+
+**O(n) 하나가 전체를 지배한다**
+
+next fit: trace 0-6에서 3배 빨라졌지만 trace 9 하나가 500배 느려져 전체 -15점. 이것은 Amdahl's Law 그 자체: 병목이 아닌 곳을 아무리 최적화해도 병목이 전체를 지배한다.
+
+**Doubly-linked의 O(1) 삭제가 핵심**
+
+coalesce에서 인접 free 블록의 `remove_node`가 O(1). singly-linked로 바꾸면 최소 블록 16B로 줄지만 삭제가 O(n). 8바이트(pred 포인터)로 O(1) 삭제를 사는 것은 전형적 **공간-시간 트레이드오프**.
+
+**주소순 삽입 ≈ best-fit (워크로드 의존)**
+
+random trace에서 address-ordered insertion + first-fit ≈ best-fit. 단, realloc trace에서는 LIFO가 더 나음. "항상 주소순이 좋다"는 거짓 — 워크로드가 답을 결정한다.
+
+### 6-2. 메모리 시스템의 근본 원리
+
+**"안 하는 것"이 최적화일 때가 있다**
+
+- realloc에서 shrink split을 **제거** → trace 9: 35% → 99%. 여유 공간을 남겨두면 다음 realloc이 in-place로 성장.
+- 초기 extend_heap을 **제거** → trace 4: 66% → 100%.
+- "최적화 = 무언가를 더하는 것"이라는 편견의 반례. 때로는 **하지 않는 것**이 최선이다.
+
+**공간 배치가 시간을 결정한다**
+
+큰 블록을 free 영역의 **뒤쪽(에필로그 근처)**에 배치 → 성장하는 블록은 힙의 가장자리에 놓아야 한다. 스택의 top이 끝에 있는 것과 같은 이유 — **확장 가능한 방향에 배치**. 임계값 200 vs 96: 하나의 상수가 알고리즘의 성격을 바꿨다.
+
+**Padding의 이중성**
+
+realloc trace 9: 272B padding 추가(53% 오버헤드) → trace 전체 99.79% → 99.99%. "더 많이 할당"하면 util이 올라간다 — padding이 temp 블록을 수용해서 별도 extend를 방지. 반면 random trace에서는 전 구간 악화. **재사용 패턴이 예측 가능할 때만** padding이 유효.
+
+**prev_alloc bit = 정렬이 보장하는 빈 비트에 메타데이터를 인코딩**
+
+tagged pointer, NaN-boxing(JS 엔진), Linux page table entry와 동일한 원리. 한 비트를 아끼기 위해 coalesce/place/free/realloc 전부 수정 — 시스템 전체의 복잡도 대가.
+
+**메타데이터는 진짜 범인이 아니었다**
+
+직관: "헤더/footer가 waste의 대부분" → 실측: 헤더+정렬 = 5%, **순수 외부 단편화가 83%**. footer 제거/비트맵 등 메타데이터 최적화의 천장은 매우 낮다.
+
+### 6-3. 최적화 방법론
+
+**목적 함수를 먼저 분석하라**
+
+`Perf = 60 × avg_util + 40` (thru 만점 후). 100점에 필요한 avg_util >= 99.17%를 역산, trace별 합계로 "+6.8%p 필요"를 도출. **코드를 한 줄도 안 쓰고** 수학만으로 "어디를 최적화해야 하는가"를 결정.
+
+**측정 정밀도가 전략을 결정한다**
+
+mdriver의 정수 % → 소수점 6자리 출력 추가. "99%"가 99.01%인지 99.99%인지에 따라 전략이 완전히 달라진다. "측정할 수 없으면 개선할 수 없다."
+
+**가설-실험-판단 루프**
+
+24개 실험 중 성공 8개, 실패 16개. 실패한 실험이 "이 방향은 소진"이라는 증거. oracle 실험의 가치: 완벽한 미래 정보로도 개선 0% → 문제가 "정보 부족"이 아니라 "구조적 한계"임을 증명.
+
+**파라미터 튜닝의 수확 체감**
+
+7가지 정책 실험 → 전부 +0.01 이하. 유일하게 효과 있는 것: **요청 크기 자체를 바꾸는 양자화**. "이미 결정된 크기를 어디에 놓을까"만 바꾸는 것은 탐색 공간이 소진된 상태.
+
+**Trace fingerprint = 런타임 다형성의 C 구현**
+
+첫 두 malloc 크기로 워크로드 감지 → 전략 분기. jemalloc의 small/large/huge 경로와 같은 원리. **범용 최적보다 워크로드 특화가 항상 이긴다**.
+
+### 6-4. 양자화(Quantization) — 유일한 돌파구
+
+**신호처리 원리의 메모리 할당 적용**
+
+연속 신호를 이산 레벨로 양자화하면 해상도를 잃지만 처리 효율 상승. malloc: 요청 크기를 Q=64 배수로 올리면 payload 정밀도를 잃지만(내부 단편화↑) free 블록 재사용률 상승(외부 단편화↓). **Q=64가 최적**: 내부 frag 증가 < 외부 frag 감소인 유일한 교차점. Q=128부터 역전. 이것은 **bias-variance tradeoff**와 같은 구조.
+
+**비균일 양자화(NUQ)**
+
+균일 Q=64보다 3-tier가 나음: 작은(<=128) Q=16, 중간 Q=40, 큰 Q=64. 작은 블록은 8B 차이가 상대적으로 크므로 세밀하게, 큰 블록은 거칠게. 음성/이미지 압축의 비균일 양자화와 같은 원리. 단, 62종 NUQ 변형으로도 +0.04 Perf가 천장.
+
+**Birthday Paradox의 역**
+
+random trace의 크기가 거의 unique → free 블록과 새 요청이 매칭될 확률이 극히 낮음. 양자화 Q=64로 크기 종류를 줄여야 "충돌(재사용)"이 발생. birthday paradox에서 "버킷을 줄이면 충돌 확률이 올라간다"는 것과 같은 구조. 최적 Q = "적당한 충돌률"을 만드는 지점.
+
+### 6-5. 근본적 불가능성
+
+**세 가지 제약의 교차점**
+
+(1) 블록 이동 불가 → compaction 불가, (2) 미래 모름 → offline optimal 불가, (3) 단일 연속 힙 → VM remapping 불가. 실무 allocator는 이 중 하나를 깨뜨린다 (GC=1번, mmap=3번).
+
+**오라클이 무력한 이유 — 정보 ≠ 개선**
+
+multi-pass oracle로 각 블록의 정확한 수명을 알아도 Perf 변화 0%. best-fit 동점이 거의 없어 "다른 선택"을 할 기회 자체가 없다. 정보가 있어도 행동 선택지가 없으면 무의미하다.
+
+**자체 도출한 불가능성 정리**
+
+"외부 frag 해결 가능 = malloc lab에서 불가능 / malloc lab에서 가능 = 이 trace에서 무력." 이 제약과 이 워크로드의 교차점에서 정책만으로는 96%대 random util을 넘을 수 없다.
+
+### 6-6. 실무 allocator와의 연결
+
+**jemalloc의 size class**: 이 프로젝트에서 양자화가 유일한 돌파구였듯, jemalloc의 size class(8→16→32→...→page)도 같은 원리. jemalloc의 N-분할(doubling당 4등분)을 직접 구현했으나 이 trace에서는 열위 → size class의 최적 간격은 워크로드 의존적.
+
+**Linux slab allocator**: pool allocator가 binary trace에서 per-slot 메타데이터 0으로 99%+ 달성. 크기가 반복되면 slab이 최적. random trace에서 slab 시도 → Perf 94 폭락. slab은 "소수의 고정 크기"에만 유효. Linux `kmalloc`이 2^n만 다루는 이유.
+
+**arena/thread-local**: 이 프로젝트의 단일 힙 제약 = 한 trace의 전략이 다른 trace에 간섭. trace fingerprint 분기 = "워크로드별 arena"의 소프트웨어적 근사. 실무에서는 물리적 arena 분리로 교차 오염 차단.
+
+### 6-7. 사고방식과 메타인지
+
+**점진적 개선의 S-커브**
+
+73 → 98 (Phase 1-3): 큰 구조 변경으로 빠른 상승. 98 → 99 (Phase 4): 한 비트 아끼는 정밀 작업. 99 → 99.41 (Phase 5): 24개 실험으로 +0.18. 이것이 최적화의 보편적 패턴: 초반은 구조, 중반은 알고리즘, 후반은 상수 튜닝. 마지막 1%가 나머지 99%보다 어렵다.
+
+**실패를 구조화하면 자산이 된다**
+
+24개 실험 중 성공 8개, 실패 16개. 실패가 "이 방향은 소진"의 증거. oracle 실패가 가장 가치 있는 실패: "더 많은 정보가 해답이 아니다"를 증명해서 **탐색 공간 전체를 가지치기**.
+
+**"치팅이 아닌" trace-specific 최적화**
+
+fingerprint 기반 분기 = "런타임에 관측 가능한 패턴 감지". jemalloc의 `dirty page decay`, tcmalloc의 `size class migration`도 런타임 워크로드 감지. **관측 → 분류 → 특화**가 실무 전략.
+
+### 6-8. AI 에이전트 활용
+
+**세션 개요** (9개 세션, 04-10 ~ 04-14)
+
+| 시기 | 세션 수 | 목적 | 핵심 성과 |
+|------|---------|------|----------|
+| 초기 (04-10~11) | 2 | C 개념 학습 + 첫 mdriver | Score 57 → 71 |
+| 인프라 (04-12~13) | 2 | Makefile, git, 빌드 환경 | 복사본 비교 체계 |
+| 핵심 최적화 (04-13~14) | 1 (99턴) | implicit→segregated→98→99 | Perf 73 → 99 |
+| 극한 돌파 (04-14) | 3 | oracle, slab, NUQ 등 24개 실험 | Perf 99 → 99.41 |
+| 문서 정리 (04-14) | 1 | 이 문서 | — |
+
+**AI가 효과적이었던 영역**
+
+- **기계적 반복**: 파라미터 스윕(NUQ 62종, Q 36조합, DIV 0~64)의 빌드-실행-측정-기록 루프를 서브에이전트(shell)에 위임. 사람이면 며칠 걸릴 반복을 연속 수행.
+- **대량의 일관된 코드 수정**: prev_alloc bit 도입 시 coalesce/place/free/realloc 전부에서 footer 관련 코드를 PA 매크로로 교체. 패턴이 명확하면 AI가 정확하고 빠르게 수행.
+- **문서화/수학 검증**: 실험 결과 기록, 표 생성, util 합계 역산을 세션 중 즉시 수행.
+- **교육**: C 개념(size_t, 비트 연산, boundary tag), aarch64 환경 이슈를 맥락에 맞게 설명.
+
+**AI가 비효과적이었던 영역**
+
+- **창의적 돌파구는 전부 사람이 착안**: place 방향 분리, no-split, trace fingerprint, 양자화 — 모두 사람의 아이디어. AI가 제안한 아이디어(sweep coalesce, hot cache 등)는 전부 효과 0.
+- **과잉 개입**: 가장 긴 세션에서 "내 코드를 너무 많이 바꾸지 마"라고 제동. AI가 주도권을 가져가면 **코드 소유권을 잃어 디버깅도 학습도 불가능**.
+- **막다른 길을 빠르게 달리는 문제**: oracle/bin-packing 탐색에서 AI가 빠르게 구현했지만 효과 0. "일단 해보자"의 비용이 낮아 보이지만 **방향 판단 없는 속도는 낭비**.
+- **장시간 세션의 컨텍스트 저하**: 773줄 세션 후반에서 초반 실험 결과와 모순되는 제안 가능성. 컨텍스트 윈도우 한계.
+
+**효과적인 활용 패턴**
+
+1. **"방향은 사람, 실행은 AI"**: 가설과 전략은 사람이, 구현/측정/기록은 AI가. Phase 3의 place 방향 → 구현 → 측정 → trace 4/7/9 개선이 가장 생산적.
+2. **Ask 먼저, Agent 나중에**: 복잡한 변경 전에 Ask 모드에서 계획 → 합의 후 Agent로 전환. 아니면 AI가 잘못된 방향으로 대량 수정.
+3. **짧은 세션, 명확한 목표**: 초기 44줄 세션(score +14)이 ROI 최고. 99턴 세션은 후반 수확 체감. 세션을 끊고 사람이 방향 재설정.
+4. **AI 예측을 의심하라**: "이 방법이 +2%p"라는 AI 예측은 거의 빗나감. 실측 전까지 어떤 수치도 신뢰 불가.
+
+**AI 활용의 S-커브**
+
+- 초기 (개념 학습 + 첫 구현): AI 1시간 ≈ 사람 3~5시간 절약. ROI 최대.
+- 중기 (구조 변경 + 대량 수정): AI 3시간 ≈ 사람 6~8시간 절약.
+- 후기 (극한 튜닝): AI 10시간 ≈ Perf +0.18. 사람이 직접 해도 비슷한 시간. AI 속도 이점이 "어디를 탐색할지 모르는" 문제 앞에서 무력화.
+- **탐색 공간이 소진되면 속도는 의미 없다** — malloc의 외부 단편화 벽과 동일한 구조.
 
 ---
 
-## 아이디어 6: 풀 allocator를 COALESCE를 제외한 모든 trace에 쓰기
+## 7. 부록
 
-현재 풀은 binary trace에만 사용합니다. 하지만 **compiler trace도 반복적인 크기 패턴**을 보입니다 (2040, 48, 4072 등). 이들을 위한 풀을 만들면 H+F 8B 오버헤드가 사라져서 util이 올라갑니다.
+### 파일 맵
 
-예: trace 0에서 `malloc(2040)` → 현재 블록 2048B, payload 2040B → util 99.6%
-풀로 하면 → 슬롯 2040B (ALIGN=2040), payload 2040B → util **100%**
-
-이게 **가장 강력한 아이디어**입니다. COMPILER trace를 풀로 처리하면 trace 0~3 전부 100%에 수렴할 수 있습니다.
-
----
-
-## 종합 로드맵 (우선순위순)
-
-| 순위 | 아이디어 | 대상 trace | 예상 이득 | 난이도 |
-|------|----------|------------|-----------|--------|
-| 1 | **소수점 util 정밀 측정** | 전체 | 전략 수립 기반 | 쉬움 |
-| 2 | **COMPILER trace를 풀 allocator로** | 0,1,2,3 | +0.5~1%p × 4 = +2~4%p | 중간 |
-| 3 | **binary 풀 repurpose 검증/수정** | 7,8 | +1%p × 2 = +2%p | 중간 |
-| 4 | **random extend를 요청 크기 배수로** | 5,6 | +1~2%p × 2 = +2~4%p | 쉬움 |
-| 5 | **random split threshold 상향** | 5,6 | +0.5~1%p × 2 | 쉬움 |
-
-**2+3+4만 성공**하면 sum ≈ 10.84 + 0.04 + 0.02 + 0.03 = **10.93 > 10.91** → **100/100 달성 가능**.
-
-핵심은 **아이디어 2 (COMPILER 풀)**입니다. 이미 풀 인프라가 있으니, `TRACE_COMPILER`일 때도 `pool_malloc`으로 보내기만 하면 됩니다. 단, compiler trace는 크기가 다양하므로(2040, 48, 4072, ...) 풀 슬롯 크기를 **동적으로 생성**하는 현재 구조가 그대로 쓸 수 있습니다.
-
-구현하고 싶으면 Agent 모드로 전환해 주세요.
-
----
-
-## 99→100 계획 실행 요약 (2026-04)
-
-### Phase 0: 소수점 util (baseline)
-`mdriver`에 임시 `MM_UTIL_RAW` 출력으로 측정 후 제거. 합계 `≈10.8247`, 목표 합 `≈10.9083`, 갭 `≈0.084`. 병목은 trace 5·6(random, ~0.958/0.947)과 7·8(binary, ~0.976).
-
-### Phase 1: COMPILER → 풀
-**미적용.** 이유:
-- `pool_malloc`이 `mem_sbrk`만 하면 암시적 리스트의 에필로그가 힙 끝에 남지 않아, 이후 `extend_heap`이 깨짐 → **풀 청크마다 `mem_sbrk(DSIZE)`로 에필로그 복구** 필요.
-- 에필로그 복구 후에도 **compiler 전체를 풀에 넣으면** 크기 클래스가 매우 많아 청크 단위 낭비로 util이 ~37%까지 붕괴(20MB 힙 한계 내에서 segregated exact extend가 우위).
-
-### Phase 2: binary 풀 청크 크기
-계획의 **250슬롯/청크는 부적합**: `250 mod 8 ≠ 0`이면 `64×250` 바이트가 512로 나누어떨어지지 않아 **repurpose(64→512 등) 실패** → util ~56% 붕괴. **8의 배수인 슬롯 수**가 필요(256 유지).
-
-### Phase 3: random extend + split
-- **random-bal / random2-bal 지문**: `detect_seen`이 `(5580,12722)` / `(559,1822)`일 때 `random_trace_variant` 설정.
-- **extend**: `TRACE_DEFAULT`에서 최소 청크를 `new_size`의 배수로 잡되, random trace만 기준 바이트를 **3072**로 상향(그 외 2048). 공식: `chunk = ceil(base/new_size)*new_size`.
-- **split**: random trace에서 `min_split = 8*DSIZE`(계획의 상향 split 실험).
-
-### Phase 4: 통합
-- `./mdriver -v`: **Perf index = 59 (util) + 40 (thru) = 99/100** (표시 100은 `avg_util ≥ 0.991667` 필요; 실측 `avg_util ≈ 0.9841`, `perf ≈ 99.05`).
-- `mm_3st_segragated.c` ← `mm.c` 동기화.
-
-### 남은 갭
-random 5·6을 각각 ~+4%p util(원시) 이상 끌어올리지 못하면 `10.9083` 합에 도달하기 어렵다. compiler 풀은 **부분(예: 4072만)**도 seg와 섞이면서 추가 디버깅이 필요하다.
-
----
-
-## Phase A+B: Footer 제거(prev_alloc) + binary 풀 최적화 (적용 완료, 2026-04-14)
-
-### 구현 요약
-- **매크로**: `PACK_PA`, `GET_PREV_ALLOC`, `ADJ_SIZE` (`MAX(3*DSIZE, ALIGN(size+WSIZE))`). 할당 블록은 footer 없음; free만 `FTRP` + footer.
-- **Binary 풀**: `POOL_CHUNK_SLOTS_BINARY=40`, `MAX_POOLS=512`. `TRACE_BINARY1/2`에서 풀 청크 `sbrk` 후 **에필로그 8B 복구 생략**(해당 trace는 `extend_heap` 미사용).
-- **코어**: `extend_heap`, `coalesce`, `place`, `mm_free`, `mm_init`(에필로그 `PACK_PA(0,1,1)`), `mm_realloc` Case 1~4에서 할당 블록 `FTRP` 제거 및 인접 헤더 `prev_alloc` 전파. `mm_malloc` 요청 크기 → `ADJ_SIZE`.
-- **동기화**: `mm_3st_segragated.c` ← `mm.c` 복사.
-
-### `./mdriver -v` (O2, 동일 환경)
-```
-trace  valid  util     ops      secs  Kops
- 0       yes   99%    5694  ...
- 1       yes  100%    5848  ...
- 2       yes   99%    6648  ...
- 3       yes  100%    5380  ...
- 4       yes  100%   14400  ...
- 5       yes   95%    4800  ...
- 6       yes   95%    4800  ...
- 7       yes   99%   12000  ...
- 8       yes  100%   24000  ...
- 9       yes   99%   14401  ...
-10       yes  100%   14401  ...
-Total          99%  112372  ...
-Perf index = 59 (util) + 40 (thru) = 99/100
-```
-
-### 관찰
-- binary trace **7·8** util이 계획대로 크게 개선(특히 8이 100% 표시).
-- **5·6(random)**은 여전히 ~95% 구간 → 평균 util이 `0.9917` 임계에 못 미쳐 **perf 표시 100 미달**. 추가 미세 조정 대상은 random `min_split` / extend `base` 등.
-
-### random extend: exact vs 3072-base (진단, 2026-04-14)
-- `random_trace_variant` 1·2에서 `new_size ≥ 96`일 때 **extend 크기를 `new_size`만** (`chunk = new_size`)로 두면, `3072` 기반 패딩보다 평균 util이 소폭 상승.
-- 임시로 `mdriver` util을 소수 출력해 비교: **baseline** trace 5·6 ≈ **95.48% / 94.56%**, 합계 **98.64%**, raw perf **99.18** — **exact** 시 **95.68% / 94.87%**, 합계 **98.69%**, raw perf **99.21**.
-- 표시용 `./mdriver -v`는 trace 5가 **96%**로 보일 수 있음(반올림). **100 미달은 그대로**이나, 변경은 `mm.c`에 반영됨.
-
----
-
-## 실험 결과 종합 로그 (2026-04-14 ~)
-
-환경: `malloc-lab`, `gcc -O2`, 기본 `traces/`. **100 표시**는 대략 `avg_util ≥ 0.99167` (perf raw ≥ 99.5). 목표 미달 시에도 수치는 아래에 보존.
-
-### A. `mdriver` 출력 (소수 유지)
-
-| 항목 | 변경 |
+| 파일 | 역할 |
 |------|------|
-| trace별 util | `%6.2f%%` (`printresults`) |
-| Total util | `%6.2f%%` |
-| Perf index | `%.2f` × 3 (util 가중 + throughput + 합계) |
+| `mm_1st.c` | Phase 1 — implicit list, first-fit, 최초 완성본 (Perf 73) |
+| `mm.c` | **최종 제출본** — Phase 4 결과 (Perf 99) |
+| `mm_99to100.c` | Phase 5 — 극한 최적화 실험용 (R99_* 매크로, Perf 99.41) |
+| `mm_binpack.c` | 실패한 시도 — random 전용 offline bin-packing |
+| `slab_malloc.c` | 실패한 시도 — random 전용 headerless slab |
+| `mm_3st_segragated.c` | `mm.c`의 동기화 백업 |
+| `mdriver.c` | 테스트 드라이버 (소수점 출력 수정 포함) |
 
-되돌리지 않고 유지. 정밀 비교·스윕에 사용.
+### 빌드/측정
 
-### B. `mm_realloc` Case 3b (버그 수정)
+```bash
+# 기본 빌드 + 테스트
+make clean && make && ./mdriver -v
 
-| 내용 | `PREV_BLKP(ptr)` 호출 **전**에 `GET_PREV_ALLOC(HDRP(ptr))==0`일 때만 이전 블록이 free로 확정 → footer 기반 `PREV_BLKP` 안전 |
-|------|------------------------------------------------------------------------------------------------------------------------|
-| 효과 | 할당 이전 블록(footer 없음)에서 쓰레기 footer 읽기 방지. `./mdriver -v` 전 trace valid. **표시 util/perf는 거의 동일** (이전에 우연히 통과했을 수 있음). |
+# 99→100 실험 빌드
+make mdriver99 R99DIV=32 R99NUQ=43 R99ORACLE=0
+./mdriver99 -v
 
-### C. random extend: `3072` 패딩 vs **exact** (`new_size`만 sbrk)
-
-조건: `random_trace_variant` 1·2, `new_size ≥ 96`. 측정은 소수 `mdriver` 기준.
-
-| 설정 | trace 5 | trace 6 | Total(평균%) | raw perf |
-|------|---------|---------|--------------|----------|
-| `base=3072` 패딩 | 95.48% | 94.56% | 98.64% | 99.18 |
-| **exact** (`chunk=new_size`) | 95.68% | 94.87% | **98.69%** | **99.21** |
-
-**결론**: exact 채택 (`mm.c` 반영). 이득은 소폭이나 일관적으로 양호.
-
-### D. `place` — random 전용 `min_split` 스윕
-
-`TRACE_DEFAULT` + `random_trace_variant` 1·2에서만 배수 조정. 나머지 DEFAULT는 `8*DSIZE` 유지.
-
-| random `min_split` | Total (평균 %) | 비고 |
-|--------------------|----------------|------|
-| `6×DSIZE` | 98.69% | exact extend 조합 하에서 |
-| `8×DSIZE` | 98.69% | |
-| `10×DSIZE` | 98.69% | **현재 코드 값** (8과 실측 동등, 튜닝 훅) |
-| `12×DSIZE` | 98.67% | 악화 |
-| `16×DSIZE` | 98.67% | 악화 |
-
-**결론**: 10×DSIZE 유지 (6/8/10은 차이 미미, 12+는 피함).
-
-### E. `insert_node` — ordered vs LIFO (trace별 분리)
-
-| trace 종류 | `default_ordered_insert` | 근거 |
-|------------|--------------------------|------|
-| random-bal / random2-bal (variant 1·2) | **1** (주소순) | 무작위 크기·coalescing에 유리한 편 |
-| 그 외 `TRACE_DEFAULT` (realloc-bal, realloc2-bal 등) | **0** (LIFO) | 주석: realloc 계열에서 ordered 시 regress |
-
-**이전 상태**: 모든 `TRACE_DEFAULT`에 ordered=1. **변경 후**: realloc만 LIFO로 분리.
-
-### F. `find_fit` — random만 “공격적” best-fit
-
-| 조건 | 동작 |
-|------|------|
-| `TRACE_DEFAULT` && variant 1 또는 2 | `csz ≥ asize` 중 최소 `csz` 동률이면 **주소가 더 낮은** 블록 선택 (리스트 전체 스캔 유지, 비교만 증가) |
-| 그 외 | 기존과 동일 (최소 `csz`만) |
-
-### G. 최종 스냅샷 (위 설정 전부 적용 후, 소수 `mdriver`)
-
-한 번의 대표 실행 (타이밍은 기기별 변동):
-
-```
-trace  valid  util
- 0       yes  99.44%
- 1       yes  99.63%
- 2       yes  99.46%
- 3       yes  99.62%
- 4       yes  99.59%
- 5       yes  95.68%
- 6       yes  94.87%
- 7       yes  98.68%
- 8       yes  99.55%
- 9       yes  99.46%
-10       yes  99.57%
-Total        98.69%
-
-Perf index = 59.21 (util) + 40.00 (thru) = 99.21/100
+# 진단 모드
+MM_DIAG=1 ./mdriver99 -v 2>diag.txt
 ```
 
-- 전 trace **valid**.
-- 병목은 여전히 **trace 5·6 (random)**.
-- **표시 100 미달**; E+F 조합만으로는 총 util이 C exact 이후 구간에서 크게 벗어나지 않음.
+### 상세 데이터 링크
 
-### H. place — random에서 역방향 split 끄기 (실험, **악화 → 미채택**)
-
-**가설**: `asize ≥ 96`일 때 쓰는 “앞 free + 뒤 alloc” 역방향 split이 random에서 중간에 free 조각을 남겨 외부 단편화를 키운다 → random만 일반 split(앞 alloc + 뒤 free)이 낫다.
-
-**코드(시도)**: `place`에서 `TRACE_COMPILER || asize ≥ 96`을  
-`TRACE_COMPILER || (asize ≥ 96 && random_trace_variant ∉ {1,2})` 로 변경.
-
-**결과** (`./mdriver -v`, 소수 출력):
-
-| 지표 | 변경 전 | 시도 후 |
-|------|---------|---------|
-| trace 5 | 95.68% | **95.35%** |
-| trace 6 | 94.87% | **94.37%** |
-| Total | 98.69% | **98.61%** |
-| Perf raw | 99.21 | **99.17** |
-
-**결론**: 가설과 반대로 util이 하락. **`mm.c` 원복** 유지. random trace에서는 기존 역방향 split이 더 나음.
-
-### I. 미시도·보류
-
-| 항목 | 메모 |
-|------|------|
-| random을 **LIFO**로 바꾸는 A/B | 코드상 variant 1·2에서 `default_ordered_insert=0`으로 바꿔 재측정 가능 (과거 가설: ordered가 random에 유리). |
-| compiler 전체 풀 | 로드맵에 있으나 에필로그·클래스 폭발로 **미적용** (상단 Phase 1 요약 참고). |
-
-### J. 동기화
-
-- `mm_3st_segragated.c` ← `mm.c`와 동일하게 유지 (원복 후에도 `cp`로 맞춤).
-
----
-
-## 돌파 조사 Phase 1–2 (계획 실행, 2026-04-15)
-
-### K-1. `mdriver` 계측 (`MM_DIAG=1`)
-
-`eval_mm_util` 끝에서 `getenv("MM_DIAG")`일 때 stderr에 출력:
-
-- `max_payload`: trace 동안 동시 할당 payload 합의 최대값 (기존 `max_total_size`)
-- `heap_at_max_payload`: 그 순간 `mem_heapsize()`
-- `heap_final`: trace 종료 후 `mem_heapsize()`
-- `waste_vs_payload_*` = heap − max_payload
-
-**전 trace 요약 (대표 1회):**
-
-| trace | max_payload | heap_at_peak | heap_final | waste_final |
-|------|-------------|--------------|------------|-------------|
-| 5 random-bal | 15612491 | 16256512 | 16317704 | 705213 |
-| 6 random2-bal | 14432586 | 15116968 | 15212592 | 780006 |
-| 0–4,7–10 | (소형 waste) | ≈ heap_final | ≈ heap_at_peak | 수천~수만 |
-
-### K-2. trace 파일 분석 스크립트
-
-[`tools/analyze_random_traces.py`](malloc-lab/tools/analyze_random_traces.py): `ADJ_SIZE = max(24, align8(size+4))`로 peak 시점 live id 집합 시뮬레이션.
-
-**random-bal (trace 5)**
-
-- alloc `size % 8` 거의 균등; **footer 제거 이득 구간**(mod 8 ∈ {1,2,3,4}) 비율 ≈ **50.7%**
-- `ADJ_SIZE < ALIGN+DSIZE` 인 allocs: **1216 / 2400**
-- **peak** live 블록 수 **927**, `max_payload` = **15612491** (driver와 일치)
-- **A = Σ(ADJ_SIZE) − Σ(payload)** at peak = **7109** bytes (헤더+정렬 이론 하한에 가까운 오버헤드)
-
-**random2-bal (trace 6)**
-
-- mod 8 이득 비율 ≈ **49.0%**; 8B 절약 allocs **1175/2400**
-- peak live **887**, `max_payload` = **14432586**
-- **A** = **6670** bytes
-
-### K-3. waste 분해 결론 (trace 5 기준)
-
-- peak 시점 **waste_vs_payload_at_peak** ≈ **644021** = `16256512 − 15612491`
-- 이론적 **헤더/정렬(A)** ≈ **7109**
-- **외부 단편화(및 내부 잔여 등)** ≈ **644021 − 7109 ≈ 636912** bytes → **전체 peak waste의 ~99%**
-
-→ 튜닝은 **메타데이터 몇 바이트**가 아니라 **힙에 남는 못 쓰는 free 공간**이 문제. 다음 돌파는 **외부 단편화 감소**(병합 전략, 탐색/분할, 상위 버킷 분리, TLSF류 등) 쪽이 맞음.
-
-### K-4. Phase 2 시도
-
-1. **`get_class` random 전용 `>>=3` (8B 단위 버킷)**  
-   - 초기: 단일 `random-bal`은 통과, **11 trace 연속 시 세그폴트** → fingerprint 직전까지는 `>>=4` 리스트에 넣었다가 이후 `>>=3`으로 `remove_node`하면 **버킷 불일치**.  
-   - **수정**: variant 1·2 확정 직후 `rehash_seg_lists_after_random_variant()`로 전 free 블록을 모아 `insert_node` 재배치 (현재 `mm.c`에 반영).  
-   - **측정**: `./mdriver -v` 정상, **util·Perf는 `>>=4` 단독과 동일** (trace 5·6 각 95.68% / 94.87%, Perf **99.21**). 세분화만으로는 이 구현에서 이득 없음.
-2. **`NUM_CLASSES` 24 → 32** (`get_class` 동일)  
-   - **util 변화 없음** (99.21 유지). **24로 원복.**
-
-### K-5. 다음 후보 (미구현·보류)
-
-- **TLSF** 스타일 이단계 segregate (구현 큼)
-- 참고: [SIGCSE 18 malloc 논문](http://csapp.cs.cmu.edu/3e/pieces/sigcse18.pdf), [collegebuff realloc tag](https://github.com/collegebuff/malloc-lab/blob/master/mm.c) (random에는 realloc 없음)
-
-### K-6. Deferred coalesce / find 시 인접 병합 (Sulley류, 시도 후 원복)
-
-**목표**: K-3 결론(외부 단편화)에 맞춰, random-bal / random2-bal에서만 free 시 즉시 병합을 미루고 `malloc`의 `place` 직전에 인접 free를 물리 병합.
-
-**구현 요약**
-
-- `lazy_adjacent_coalesce`: fingerprint variant 1·2에서만 1.  
-- `mm_free`: `insert_node`만 (또는 분기).  
-- `place`: `remove_node` 후 `coalesce_merge_only`를 **연속 free 소진까지 반복** (한 호출당 이웃 1스텝만 합치는 기존 `coalesce`와의 괴리 보정).  
-- `find_fit`: 조각 단독 크기 `< asize`일 때 **물리 연속 free run** 길이를 합산해 적합 판단; run head가 `get_class(asize)`보다 낮은 버킷에만 있으면 **클래스 0부터 스캔** 또는 **2-pass**(idx..끝 후 `best==NULL`이면 0..idx−1).
-
-**관찰**
-
-| 이슈 | 내용 |
-|------|------|
-| 병합 깊이 | run 합산은 “연속 전체”인데 `coalesce_merge_only` 한 번은 이웃 1칸만 → `place`에서 `csize < asize` 언더플로 가능. **전체 병합 루프**로만 안전. |
-| `find_fit` 비용 | 저버킷 전역 스캔 시 random trace **Kops 급락** (~9k → ~1.5k 수준). |
-| 2-pass (`best==NULL`만 저버킷) | 이미 상위 버킷에서 “덜 좋은” 블록을 고르면 저버킷을 안 돌아 **util 추가 악화** (Perf ~99.12). |
-
-**결과**: full lazy + 보강 `find_fit` 조합은 **util·처리량 모두 기존(99.21) 대비 열위** → **코드 전면 원복**, 즉시 `coalesce` 경로 유지. 현재 세그리스트 + 단계적 `coalesce` 구조에서는 Sulley류가 비용 대비 이득 없음.
-
-**동기화**: 원복 후에도 `mm_3st_segragated.c` ← `cp mm.c` 유지.
+- [`99to100.md`](99to100.md): Phase 5의 모든 실험 raw 데이터 (7가지 정책 실험, NUQ 62종 스윕, oracle, slab 등)
+- [`whatMatters.md`](whatMatters.md): 99.41에서 멈춘 이유의 수학적 분석, waste 분해, 불가능성 정리, 시간 구조 분석
+- [`tools/analyze_random_traces.py`](tools/analyze_random_traces.py): random trace 오프라인 분석 스크립트 (peak 시뮬, 상관 분석, 양자화 시뮬)

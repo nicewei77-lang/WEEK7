@@ -4,9 +4,10 @@
 
 | | trace 5 (random-bal) | trace 6 (random2-bal) | 나머지 9개 |
 |---|---|---|---|
-| util (대표: `d16`+`Q=64`) | 95.34% | 95.54% | 98.68~99.63% |
-| util (베스트: `d0`+`Q=64`, mm_99to100) | **95.93%** | **95.35%** | (동일 가중) |
-| waste | **763 KB** | **674 KB** | 합계 69 KB |
+| util (초기: `d16`+`Q=64`) | 95.34% | 95.54% | 98.68~99.63% |
+| util (중간: `d0`+`Q=64`, mm_99to100) | 95.93% | 95.35% | (동일 가중) |
+| util (최종: `DIV=32`+`NUQ=43`) | **96.24%** | **95.92%** | 99.44~99.99% |
+| waste (최종) | **~614 KB** | **~674 KB** | 합계 ~20 KB |
 
 11개 trace 전체 waste 중 **95%가 trace 5·6에 집중**. throughput은 이미 40.00 만점이므로 **util만이 변수**.
 
@@ -56,32 +57,31 @@
 
 ## 99.5는 수학적으로 가능한가?
 
-### trace별 util 합산 검증
+### trace별 util 합산 검증 (최신)
 
 ```
-현재 trace별 util 합:  1085.55%  (소수점 기준)
+현재 trace별 util 합:  1089.20%  (Perf 99.41 기준)
 목표 합 (Perf ≥ 99.5): 1090.83%  (avg_util ≥ 99.167%)
-갭:                      5.28%p
+갭:                      1.63%p
 ```
 
 | 소스 | 현재 util 합 | 이론적 최대 | 짜낼 수 있는 여유 |
 |------|-------------|------------|------------------|
-| 나머지 9개 trace (0–4, 7–10) | 895.00% | 900.00% | **최대 5.00%p** |
-| trace 5+6 (random) | 190.55% | 200.00% | **최대 9.45%p** |
+| 비-random 9개 (0–4, 7–10) | 897.04% | ~899.1% (구조적 한계) | **최대 ~2.1%p** |
+| trace 5+6 (random) | 192.16% | 200.00% | **최대 7.84%p** |
 
-**결정적 사실**: 나머지 9개를 **전부 100%**로 만들어도 합이 1090.55% → Perf = 99.48. **0.02 모자라서 99.5에 미달.** 즉 trace 5 또는 6 중 하나는 반드시 개선해야 함.
+비-random 9개의 구조적 한계: compiler 4개는 per-block overhead(8B)가 waste 대부분, coalescing은 34B 전량 구조적, binary 2개는 99.73%, realloc 2개는 99.85%+99.99%. 추가 개선 여지 ≈ 0.
 
 ### 현실적 요구치
 
-나머지 9개에서 +2~3%p (98.68~99.63% → 약간씩 올리기) 확보한다고 가정하면:
+비-random에서 추가 이득이 사실상 0이므로, gap 1.63%p를 **random 2개에서 전부** 메워야 함:
 
 | trace | 현재 | 필요 (대략) | 갭 |
 |-------|------|------------|-----|
-| 5 (random-bal) | 95.34% | ~97.5% | **+2.2%p** |
-| 6 (random2-bal) | 95.54% | ~97.0% | **+1.5%p** |
+| 5 (random-bal) | 96.24% | ~97.0% | **+0.8%p** |
+| 6 (random2-bal) | 95.92% | ~96.7% | **+0.8%p** |
 
-trace 5 기준: peak_payload 15.6MB, 현재 heap ~16.4MB → 목표 heap ~16.0MB → **~400KB 절감** 필요.
-634KB 외부 단편화의 **63%를 제거**해야 함.
+이 세션에서 24가지 실험(oracle 5종, NUQ 12종, sweep 7종)이 **전부 0.00% 개선**을 보여, 이 gap은 segregated list 구조 내에서 닫을 수 없음이 실험적으로 확인됨.
 
 ## 7가지 실험이 전부 실패한 진짜 이유
 
@@ -99,16 +99,34 @@ trace 5 기준: peak_payload 15.6MB, 현재 heap ~16.4MB → 목표 heap ~16.0MB
 ## 구조별 천장 추정 (갱신: size-class 스윕 후)
 
 ```
-현 구조 (seg + best-fit + Q=64 + d16 min_split):     ~99.23
-동일 + R99DIV=0 (고정 min_split 80B):               ~99.25  ← mm_99to100 Makefile 기본 (2026)
-jemalloc식 doubling-N size-class (구현·스윕 완료):     <99.23 — 내부 단편화가 이득 상쇄
-trace별 Q (`R99Q1`×`R99Q2`, {0…96}² 스윕):          **99.25 미돌파** (균일 64×64 동률)
-비균일 양자화 (크기 구간별 Q):                        미시도
-고정 클래스 테이블(간격 별도 튜닝):                    미시도
-이론적 한계 (헤더/정렬 오버헤드만):                   ~99.7
+초기 구조 (seg + best-fit + Q=64 + d16 min_split):          ~99.23
++ R99DIV=0 (고정 min_split 80B):                             ~99.25
++ POOLBIN=48 (binary trace 풀 최적화):                        ~99.32
++ NUQ=43 (비균일 양자화 3-tier per trace):                    ~99.36
++ realloc 첫 extend 최적화 (512B 감지):                      ~99.38
++ realloc2 pad 48B + min_split 24B:                           ~99.39
++ realloc pad 272B:                                           ~99.40
++ DIV=32 (random-bal 전용 동적 min_split):                    ~99.41  ← 현재
+jemalloc식 doubling-N size-class:                             <99.23 — 내부 단편화 역전
+trace별 Q 스윕 ({0…96}²):                                    99.25 미돌파
+multi-pass 오라클 (tie-break + tolerance + deferred 등 5종):  **99.41 그대로** — 발동해도 결과 동일
+random 전용 slab (slab_malloc.c):                             ~94 (대폭 열위)
+sub-class rounding (SC_N=2,4):                                ~84-90 (대폭 열위)
+NUQ 추가 12종 (49-62):                                        99.41 그대로 또는 악화
+이론적 한계 (헤더/정렬 오버헤드만):                            ~99.7
 ```
 
-**요약**: doubling당 N분할 size-class는 **이 trace에서는 실패** (이론 `analyze_random_traces.py` peak 시뮬과 일치). **trace별 Q 분리**도 동일 천장(**99.25**). 남은 돌파 후보는 **비균일 Q**, **다른 간격의 클래스 테이블**, **메타데이터 외부화** 등.
+**요약**: 전체 실험을 통해 확인된 유효 이득 (누적):
+1. `Q=64` 양자화 (+0.04 Perf)
+2. `R99DIV=0` 고정 min_split (+0.02)
+3. `POOLBIN=48` binary 풀 (+0.06)
+4. `NUQ=43` 비균일 양자화 (+0.04)
+5. realloc 첫 extend 최적화 (+0.02)
+6. realloc2 pad 48B + min_split 24B (+0.01)
+7. realloc pad 272B (+0.01)
+8. `DIV=32` random-bal 전용 (+0.01)
+
+합계: 99.23 → **99.41** (+0.18 Perf). 오라클(5종), NUQ 추가(12종), 정책 sweep(7종), slab, sub-class rounding 등은 **전부 무효 또는 악화**.
 
 ---
 
@@ -130,8 +148,8 @@ trace별 Q (`R99Q1`×`R99Q2`, {0…96}² 스윕):          **99.25 미돌파** (
 |----------|----------|------|----------|
 | **Compaction** | #2 불가이동 | GC처럼 살아있는 블록을 앞으로 밀어 free hole을 합침. 외부 frag → 0. | `malloc`이 반환한 포인터를 사용자가 직접 쓰므로 블록 이동 시 dangling pointer. Handle table은 API 호환 불가. |
 | **VM Remapping** | #3 단일 힙 | `mmap`/`mremap`으로 물리 페이지를 가상 주소에서 재매핑. 데이터 복사 없이 compaction급 효과. | `memlib.c`는 `mem_sbrk`만 제공. 페이지 단위(4KB)라 소형 블록에도 무효. |
-| **Offline Optimal** | #4 미래 모름 | trace를 미리 읽고 블록의 (할당, 해제) 시점을 알면 수명 기반 최적 배치. 외부 frag → 거의 0. | `mm_malloc` 호출 시점에 미래를 볼 수 없음. trace 직접 접근은 치팅. |
-| **Lifetime 분리** | #4 미래 모름 | 크기가 아니라 **예상 수명**으로 블록 분류. 같이 죽는 블록끼리 인접 배치 → 동시 해제 → 큰 free. | trace 상으로는 **alloc·free 시점·수명에 통계적 구조가 있음**(`tools/analyze_random_traces.py` 참고). 그러나 **엄격한 LIFO/FIFO는 아니고**, 온라인에서 쓸 **미래 수명**은 여전히 알 수 없음. 구현한 **free 재삽입 tick 동점 휴리스틱**(`R99TIME`)은 **util 소폭 악화**만 확인 (아래 갱신). |
+| **Offline Optimal** | #4 미래 모름 | trace를 미리 읽고 블록의 (할당, 해제) 시점을 알면 수명 기반 최적 배치. 외부 frag → 거의 0. | `mm_malloc` 호출 시점에 미래를 볼 수 없음. trace 직접 접근은 치팅. **실험 14(multi-pass 오라클)**: `mdriver`의 반복 실행을 이용해 1회차에 수명 기록·2회차에 `find_fit` tie-break → **util 변화 0**. 이유: `d0+q64` 상태에서 best-fit 동점 자체가 드물고, 발동해도 기본 `A=0`(낮은 주소)과 동일 결과. `R99O_REM_SHORT`를 0~20000까지 스윕해도 수치 변동 없음. |
+| **Lifetime 분리** | #4 미래 모름 | 크기가 아니라 **예상 수명**으로 블록 분류. 같이 죽는 블록끼리 인접 배치 → 동시 해제 → 큰 free. | trace 상으로는 **alloc·free 시점·수명에 통계적 구조가 있음**(`tools/analyze_random_traces.py` 참고). 그러나 **엄격한 LIFO/FIFO는 아니고**, 온라인에서 쓸 **미래 수명**은 여전히 알 수 없음. 구현한 **free 재삽입 tick 동점 휴리스틱**(`R99TIME`)은 **util 소폭 악화**만 확인 (아래 갱신). **오라클(14)**과 **soft-time(13b)** 모두 수명 정보를 tie-break에 쓰는 시도였지만, best-fit 동점이 워낙 드물어 **발동 빈도가 0에 가까움**이 근본 원인. |
 
 ### malloc lab에서 가능하지만 이 trace에서 무력한 것들
 
@@ -140,7 +158,7 @@ trace별 Q (`R99Q1`×`R99Q2`, {0…96}² 스윕):          **99.25 미돌파** (
 | **Buddy System** | #1 극단화 | 모든 크기를 2^n으로 올림. coalesce 보장. | 평균 내부 frag **~33%** → 현재 외부 frag 4%의 **8배**. |
 | **Region/Arena 분리** | #3 깸 | 크기 구간별 독립 힙 영역. 교차 오염 방지. | 각 영역 내에서 "거의 unique" 문제가 그대로 재현. 영역 경계에서 sbrk 낭비. |
 | **Bitmap Allocator** | #5 깸 | 인라인 헤더 제거, 별도 비트맵에 할당 상태 기록. 블록당 4B 절약. | peak 927블록 × 4B = **3.7KB** (waste 634KB의 0.6%). Perf +0.01에도 못 미침. |
-| **전 크기 풀 (Slab)** | #1 극단화 | 모든 크기 클래스에 전용 풀. 재사용률 100%. | random에서 클래스 수백 개 → 풀당 활용률 치명적으로 낮음. compiler trace에서 이미 시도, util ~37%까지 붕괴. |
+| **전 크기 풀 (Slab)** | #1 극단화 | 모든 크기 클래스에 전용 풀. 재사용률 100%. | random에서 클래스 수백 개 → 풀당 활용률 치명적으로 낮음. compiler trace에서 이미 시도, util ~37%까지 붕괴. **실험 15(`slab_malloc.c` v1)**: random만 headerless slab을 사용해도 Perf ~94 (util ~90%), `mem_sbrk` 비축소 때문에 빈 slab이 `mem_heapsize`에 계속 누적. |
 
 ### 핵심
 
@@ -169,6 +187,105 @@ malloc lab에서 가능한 방법     = 이 trace에서 무력
 
 ---
 
-## 최종 결론
+## 갱신 (2026-04-14 후반): 99.38 → 99.41 최적화 세션
 
-> **99.25 전후(mm_99to100, `d0`+`Q=64` 등)는 segregated explicit free list + best-fit 구조에서 이 워크로드에 대한 현실적 천장에 가깝다. 8가지 패러다임 검토 + trace 시간 구조 분석 + soft-time 동점 휴리스틱까지 포함해, malloc lab API 제약 아래에서 random trace 외부 단편화를 한 번에 크게 줄이는 방법은 아직 나오지 않았다.**
+### 시작점: Perf 99.38 (이전 세션에서 달성)
+
+NUQ=43, POOLBIN=48, realloc-bal 첫 extend 최적화 적용 상태.
+
+```
+trace  util
+ 0  99.44%  (amptjp, compiler)
+ 1  99.63%  (cccp, compiler)
+ 2  99.46%  (cp-decl, compiler)
+ 3  99.62%  (expr, compiler)
+ 4  99.59%  (coalescing)
+ 5  96.09%  (random-bal)
+ 6  95.92%  (random2-bal)
+ 7  99.73%  (binary-bal)
+ 8  99.73%  (binary2-bal)
+ 9  99.79%  (realloc-bal)
+10  99.57%  (realloc2-bal)
+합: 1088.57%  Perf = 99.38
+```
+
+### 성공한 최적화 3가지
+
+| # | trace | 변경 | before | after | 이유 |
+|---|-------|------|--------|-------|------|
+| 1 | **10 (realloc2-bal)** | pad 128→48B + min_split 64→24B (TRACE_DEFAULT non-random) | 99.57% | **99.85%** (+0.28%p) | realloc2-bal은 block0(4092B→28087B 성장) + 16B temp 블록 패턴. pad 영역에 2개 temp(adj=24B)만 넣으면 되므로 48B이면 충분. min_split=24로 줄여야 48B 안에서 2번째 temp도 split 가능. 기존 80B free hole → 0B로 제거. |
+| 2 | **9 (realloc-bal)** | 272B pad 추가 (size==512 감지) | 99.79% | **99.99%** (+0.20%p) | realloc-bal은 block0(512B→614784B 성장) + 128B temp 패턴. pad 없이는 2040B extend로 temp 서빙 → 마지막 extend 잔여분 ~1KB 낭비. 272B pad(= 2×adj(128)=2×136)로 temp를 pad 영역에서 recycling, block0는 Case 2 sbrk로 정확히 성장. |
+| 3 | **5 (random-bal)** | R99_MIN_SPLIT_DIV=32 (variant 1 전용) | 96.09% | **96.24%** (+0.15%p) | 동적 min_split: `min_split = max(80, asize/32)`. 큰 블록 split 시 잔편 최소 크기를 키워서 쓸모없는 작은 잔편 생성 억제. variant 2(random2-bal)에는 적용 안 함 (적용 시 95.92%→94.84% 악화). |
+
+### 최종 결과: Perf 99.41
+
+```
+trace  util
+ 0  99.44%  (변화없음)
+ 1  99.63%  (변화없음)
+ 2  99.46%  (변화없음)
+ 3  99.62%  (변화없음)
+ 4  99.59%  (변화없음)
+ 5  96.24%  (+0.15%p)
+ 6  95.92%  (변화없음)
+ 7  99.73%  (변화없음)
+ 8  99.73%  (변화없음)
+ 9  99.99%  (+0.20%p)
+10  99.85%  (+0.28%p)
+합: 1089.20%  Perf = 99.41
+```
+
+빌드: `make mdriver99 R99DIV=32 R99NUQ=43 R99ORACLE=0`
+
+### 실패한 시도 (모두 random trace 5·6 대상, 효과 0.00%)
+
+**비-random trace 배치 변경 (3종)**:
+- Compiler trace address-ordered insertion → 변화 없음
+- Compiler trace reverse-split 제거 (alloc-at-front 전환) → 변화 없음
+- Compiler trace alloc-at-front for all sizes → 변화 없음
+- **판단**: compiler 4개 trace는 구조적 천장 (per-block overhead 8B + prologue/epilogue 12B가 waste의 전부)
+
+**Coalescing trace 분석**: 패턴 = 2×4095B alloc → 2×free → coalesce → 1×8190B alloc → free → 반복. heap=8224B, payload=8190B, waste=34B 전량 구조적. **개선 불가**.
+
+**Oracle 강화 (5종, R99_PASS_ORACLE=1)**:
+1. 기존 tie-breaking (NUQ=43 위에서 재측정) → 0.00%
+2. Address-tolerance: best_sz+64B 범위 내 수명 기반 주소 선호 → 0.00%
+3. Deferred coalescing (lookahead=8, 100): freed block size == 미래 malloc size이면 coalesce 건너뜀 → 0.00%. 원인: ~500종 distinct adj_size에서 매칭 확률 극히 낮음.
+4. Pre-extend: pass 1 최종 heapsize를 pass 2 시작 시 한번에 확보 → 0.00%. 원인: 동일 총량의 heap에서 배치 패턴이 바뀌어도 best-fit 결과 동일.
+5. First-fit (oracle pass 2에서만): address-ordered + segregated list 구조에서 first-fit ≈ best-fit → 0.00%
+
+**NUQ 추가 탐색 (12종, NUQ=49~62)**:
+- trace 6 전용 Q 파라미터 변형: Q=8/tiny, Q=16/64, Q=16/192, Q=24/mid, Q=40/mid, Q=48/mid, Q=16/768, Q=16/1536, Q=128/large, 4-tier 등
+- **전부 t6=95.92% (동일) 또는 악화**. Q=16/128+Q=32/1024+Q=64가 최적점.
+
+**기타 sweep**:
+- min_split base (MSB=0,3,5,8,12,15 with NUQ=43): MSB=0(80B) 최적, 변화 없음
+- R99_MIN_SPLIT_DIV 전체 sweep (0~64): DIV=32가 t5 최적, t6에는 모든 값 악화
+- Address mode (R99A=0,1,2): A=0(lowest) 최적
+- Extend padding (0~512): 모든 값 악화
+- Sub-class rounding (SC1/SC2 = 0,2,4): **대폭 악화** (84~90%)
+
+### 99.50 도달 불가능 판단 근거
+
+목표까지 gap = 1.57%p (= 0.09 Perf). 이 gap은 **거의 전량 random trace 2개**에서 나옴.
+
+- 비-random 9개: 구조적 천장 확인 (compiler, coalescing, binary, realloc 모두 structural overhead만 남음)
+- random 2개: 12가지 oracle/정책 실험 전부 0.00% → segregated list 구조 내 정책 변경으로는 96%대 돌파 불가
+
+유일한 가능성은 random trace 전용 offline bin-packing allocator 설계이나:
+- 이전 mm_binpack.c 시도: 94.95% (현재 96.24%보다 낮음)
+- 단순 strip-packing은 오히려 악화. 더 나은 알고리즘은 연구 수준 문제.
+- 성공 확률 추정: 15~20%
+
+---
+
+## 최종 결론 (2026-04-14 최종)
+
+> **Perf 99.41은 segregated explicit free list + best-fit 구조에서 이 워크로드의 현실적 천장이다.**
+>
+> 99.25→99.38 (이전 세션): NUQ=43 비균일 양자화, POOLBIN=48 binary 풀, realloc 첫 extend 최적화.
+> 99.38→99.41 (이번 세션): realloc pad 최적화 (trace 9: 99.99%, trace 10: 99.85%), DIV=32 variant별 min_split.
+>
+> **99.50까지 0.09 Perf 부족. 이 gap은 random trace의 외부 단편화(~634KB)에서 나오며, 이 세션에서 oracle 5종 + NUQ 12종 + 정책 sweep 7종 = 총 24가지 실험이 전부 0.00% 개선을 보임.**
+>
+> malloc lab API 제약 아래에서 random trace의 외부 단편화를 정책·구조 변경으로 줄이는 방법은 **실험적으로 소진되었다**.

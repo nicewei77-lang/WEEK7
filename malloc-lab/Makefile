@@ -49,16 +49,40 @@ R99SC1 ?=
 R99SC2 ?=
 R99SC1_EFF = $(if $(strip $(R99SC1)),$(R99SC1),$(R99SC))
 R99SC2_EFF = $(if $(strip $(R99SC2)),$(R99SC2),$(R99SC))
+R99NUQ ?= 0
+R99MSB ?= 0
 R99ORACLE ?= 0
 R99OREM ?= 900
-MM99_O = mm_99to100-d$(R99DIV)-s$(R99SWEEP)-q$(R99Q1_EFF)x$(R99Q2_EFF)-sc$(R99SC1_EFF)x$(R99SC2_EFF)-a$(R99A)t$(R99ATHR)-i$(R99ISO)-c$(R99CACHE)-tm$(R99TIME)-xp$(R99XPAD)-xct$(R99XPCT)-o$(R99ORACLE)rem$(R99OREM).o
+R99DIV2 ?= 0
+MM99_O = mm_99to100-d$(R99DIV)-s$(R99SWEEP)-q$(R99Q1_EFF)x$(R99Q2_EFF)-sc$(R99SC1_EFF)x$(R99SC2_EFF)-a$(R99A)t$(R99ATHR)-i$(R99ISO)-c$(R99CACHE)-tm$(R99TIME)-xp$(R99XPAD)-xct$(R99XPCT)-nuq$(R99NUQ)-o$(R99ORACLE)rem$(R99OREM).o
 MM99_OBJS = mdriver.o $(MM99_O) memlib.o fsecs.o fcyc.o clock.o ftimer.o
 
 mdriver99: $(MM99_OBJS)
 	$(CC) $(CFLAGS) -o mdriver99 $(MM99_OBJS)
 
+# Slab allocator build (slab_malloc.c): random traces use headerless slabs; same R99* as mdriver99.
+SLAB_SLOTS ?= 256
+POOLBIN ?= 48
+SLAB_O = slab_malloc-d$(R99DIV)-s$(R99SWEEP)-q$(R99Q1_EFF)x$(R99Q2_EFF)-sc$(R99SC1_EFF)x$(R99SC2_EFF)-a$(R99A)t$(R99ATHR)-i$(R99ISO)-c$(R99CACHE)-tm$(R99TIME)-xp$(R99XPAD)-xct$(R99XPCT)-sl$(SLAB_SLOTS)pb$(POOLBIN).o
+SLAB_OBJS = mdriver.o $(SLAB_O) memlib.o fsecs.o fcyc.o clock.o ftimer.o
+
+mdriver_slab: $(SLAB_OBJS)
+	$(CC) $(CFLAGS) -o mdriver_slab $(SLAB_OBJS)
+
+$(SLAB_O): slab_malloc.c mm.h memlib.h
+	$(CC) $(CFLAGS) -DR99_MIN_SPLIT_DIV=$(R99DIV) -DR99_SWEEP_COALESCE=$(R99SWEEP) -DR99_QUANT_ALIGN=$(R99Q) -DR99_QUANT_ALIGN_V1=$(R99Q1_EFF) -DR99_QUANT_ALIGN_V2=$(R99Q2_EFF) -DR99_SC_N1=$(R99SC1_EFF) -DR99_SC_N2=$(R99SC2_EFF) -DR99_ADDR_MODE=$(R99A) -DR99_ADDR_BIG_THR=$(R99ATHR) -DR99_ISO_PREFER=$(R99ISO) -DR99_CACHE_ENABLE=$(R99CACHE) -DR99_SOFT_TIME=$(R99TIME) -DR99_EXT_PAD=$(R99XPAD) -DR99_EXT_PCT=$(R99XPCT) -DR99_PASS_ORACLE=0 -DR99O_REM_SHORT=$(R99OREM) -DSLAB_CHUNK_SLOTS=$(SLAB_SLOTS) -DPOOL_CHUNK_SLOTS_BINARY=$(POOLBIN) -c -o $@ $<
+
 $(MM99_O): mm_99to100.c mm.h memlib.h
-	$(CC) $(CFLAGS) -DR99_MIN_SPLIT_DIV=$(R99DIV) -DR99_SWEEP_COALESCE=$(R99SWEEP) -DR99_QUANT_ALIGN=$(R99Q) -DR99_QUANT_ALIGN_V1=$(R99Q1_EFF) -DR99_QUANT_ALIGN_V2=$(R99Q2_EFF) -DR99_SC_N1=$(R99SC1_EFF) -DR99_SC_N2=$(R99SC2_EFF) -DR99_ADDR_MODE=$(R99A) -DR99_ADDR_BIG_THR=$(R99ATHR) -DR99_ISO_PREFER=$(R99ISO) -DR99_CACHE_ENABLE=$(R99CACHE) -DR99_SOFT_TIME=$(R99TIME) -DR99_EXT_PAD=$(R99XPAD) -DR99_EXT_PCT=$(R99XPCT) -DR99_PASS_ORACLE=$(R99ORACLE) -DR99O_REM_SHORT=$(R99OREM) -c -o $@ $<
+	$(CC) $(CFLAGS) -DR99_MIN_SPLIT_DIV=$(R99DIV) -DR99_SWEEP_COALESCE=$(R99SWEEP) -DR99_QUANT_ALIGN=$(R99Q) -DR99_QUANT_ALIGN_V1=$(R99Q1_EFF) -DR99_QUANT_ALIGN_V2=$(R99Q2_EFF) -DR99_SC_N1=$(R99SC1_EFF) -DR99_SC_N2=$(R99SC2_EFF) -DR99_ADDR_MODE=$(R99A) -DR99_ADDR_BIG_THR=$(R99ATHR) -DR99_ISO_PREFER=$(R99ISO) -DR99_CACHE_ENABLE=$(R99CACHE) -DR99_SOFT_TIME=$(R99TIME) -DR99_EXT_PAD=$(R99XPAD) -DR99_EXT_PCT=$(R99XPCT) -DR99_NONUNIFORM_Q=$(R99NUQ) -DR99_MINSPLIT_BASE=$(R99MSB) -DR99_PASS_ORACLE=$(R99ORACLE) -DR99O_REM_SHORT=$(R99OREM) -c -o $@ $<
+
+# Oracle bin-packing allocator (mm_binpack.c): no R99 flags needed, all hardcoded.
+BP_OBJS = mdriver.o mm_binpack.o memlib.o fsecs.o fcyc.o clock.o ftimer.o
+
+mdriver_bp: $(BP_OBJS)
+	$(CC) $(CFLAGS) -o mdriver_bp $(BP_OBJS)
+
+mm_binpack.o: mm_binpack.c mm.h memlib.h
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 mdriver.o: mdriver.c fsecs.h fcyc.h clock.h memlib.h config.h mm.h
 memlib.o: memlib.c memlib.h
@@ -72,6 +96,6 @@ handin:
 	cp mm.c $(HANDINDIR)/$(TEAM)-$(VERSION)-mm.c
 
 clean:
-	rm -f *~ *.o mdriver mdriver99 mm_99to100-*.o mm_99to100-d*.o
+	rm -f *~ *.o mdriver mdriver99 mdriver_slab mdriver_bp mm_99to100-*.o mm_99to100-d*.o slab_malloc-*.o
 
 
